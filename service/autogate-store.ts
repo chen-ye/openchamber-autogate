@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
+import { zstdDecompressSync } from "node:zlib";
 import type {
   GuestStatusRow,
   GuestStatusTone,
@@ -8,10 +10,15 @@ import type {
   ServiceMark,
 } from "@openchamber/sdk";
 import type {
+  AutoGateEvalDetail,
+  AutoGateS2Message,
+  AutoGateS2SessionDetail,
+  AutoGateS2ToolCall,
   AutoGateSessionSummary,
   AutoGateStateSnapshot,
   CircuitBreakerState,
   ClassifierVerdict,
+  EvalSessionCleanupMode,
   EvalStatsSummary,
   LiveRuntimeState,
   NormalizedCascadeTrace,
@@ -23,6 +30,18 @@ import type {
   SystemOneExecutionMode,
   SystemOneHealthState,
 } from "../shared/types.ts";
+import {
+  countOpenUnsurePermissions,
+  DEFAULT_MARK_STALE_WINDOW_MS,
+  evalCompletedAt,
+  hasOpenUnsurePermission,
+  isEvaluationActive,
+  isInFlightItemResolved,
+  recordObservedAllowVerdict,
+  recordObservedRuntimeVerdict,
+  resolveEffectiveSessionVerdict,
+  type OpenCodeTrackerState,
+} from "./opencode-tracker.ts";
 
 export const DEFAULT_SYSTEM_ONE_ENDPOINT = "http://127.0.0.1:4006/v1/systemone";
 export const DEFAULT_SYSTEM_ONE_MODEL = "gemini-decision-1";
@@ -30,11 +49,12 @@ export const DEFAULT_SYSTEM_ONE_TIMEOUT_MS = 4000;
 export const DEFAULT_CLASSIFIER_MODEL = "google/gemini-3.5-flash-lite";
 export const DEFAULT_CLASSIFIER_TIMEOUT_MS = 45000;
 export const DEFAULT_CONSECUTIVE_BLOCK_THRESHOLD = 3;
-export const EVAL_TAIL_MAX_BYTES = 512 * 1024;
 export const EVAL_MAX_ENTRIES = 200;
+export const EVAL_STORE_BUSY_TIMEOUT_MS = 5000;
 export const SYSTEM_ONE_HEALTH_TIMEOUT_MS = 800;
 export const SYSTEM_ONE_HEALTH_CACHE_TTL_MS = 3000;
-export const MARK_STALE_WINDOW_MS = 15 * 60 * 1000;
+export const MARK_STALE_WINDOW_MS = DEFAULT_MARK_STALE_WINDOW_MS;
+export const MAX_S2_PAYLOAD_DECOMPRESSED_BYTES = 6 * 1024 * 1024;
 
 export interface AutoGateEnv {
   [key: string]: string | undefined;
@@ -125,6 +145,18 @@ const normalizeFallbackMode = (val: unknown): ReviewFallbackMode | undefined => 
 
 const normalizeExecutionMode = (val: unknown): SystemOneExecutionMode =>
   val === "cascade" ? "cascade" : "race";
+
+export const normalizeEvalSessionCleanup = (
+  val: unknown,
+  fallback: EvalSessionCleanupMode = "export-and-delete",
+): EvalSessionCleanupMode => {
+  if (typeof val === "string") {
+    const lower = val.trim().toLowerCase();
+    if (lower === "export-and-delete") return "export-and-delete";
+    if (lower === "archive") return "archive";
+  }
+  return fallback;
+};
 
 const normalizeVerdict = (val: unknown): ClassifierVerdict | null => {
   if (typeof val !== "string") return null;
@@ -221,14 +253,28 @@ export const loadSanitizedConfig = (env: AutoGateEnv = process.env): SanitizedAu
       (typeof raw.ntfyToken === "string" && raw.ntfyToken.trim()),
   );
 
-  const rawEvalLog =
-    (typeof env.AUTOGATE_EVAL_LOG === "string" && env.AUTOGATE_EVAL_LOG.trim()) ||
-    (typeof raw.evalLogFile === "string" && raw.evalLogFile.trim()) ||
-    (typeof ompObj.evalLogFile === "string" && ompObj.evalLogFile.trim()) ||
+  const opencodeObj = isRecord(raw.opencode) ? raw.opencode : {};
+
+  const rawEvalDb =
+    nonEmptyString(env.AUTOGATE_EVAL_DB) ??
+    nonEmptyString(opencodeObj.evalDbFile) ??
+    nonEmptyString(raw.evalDbFile) ??
+    nonEmptyString(ompObj.evalDbFile) ??
     "";
-  const evalLogFile = rawEvalLog
-    ? path.resolve(expandHomePath(rawEvalLog, env))
-    : path.join(getHomeDir(env), ".omp", "logs", "autogate-evals.jsonl");
+  const evalDbFile = rawEvalDb
+    ? rawEvalDb === ":memory:"
+      ? ":memory:"
+      : path.resolve(expandHomePath(rawEvalDb, env))
+    : path.join(paths.configDir, "evals.db");
+
+  const rawEvalSessionCleanup =
+    nonEmptyString(env.AUTOGATE_EVAL_SESSION_CLEANUP) ??
+    nonEmptyString(opencodeObj.evalSessionCleanup) ??
+    nonEmptyString(raw.evalSessionCleanup);
+  const evalSessionCleanup = normalizeEvalSessionCleanup(
+    rawEvalSessionCleanup,
+    "export-and-delete",
+  );
 
   const rawS1 = isRecord(raw.systemOne) ? raw.systemOne : {};
   const s1Enabled =
@@ -266,7 +312,8 @@ export const loadSanitizedConfig = (env: AutoGateEnv = process.env): SanitizedAu
     ntfyServer,
     ntfyTopic,
     hasNtfyToken,
-    evalLogFile,
+    evalDbFile,
+    evalSessionCleanup,
     systemOne: {
       enabled: s1Enabled,
       executionMode: s1Mode,
@@ -302,7 +349,11 @@ export const atomicWriteJson = (filePath: string, payload: unknown): void => {
 
 export const updateConfigFile = (
   env: AutoGateEnv,
-  patch: Partial<{ autoMode: boolean; reviewFallbackMode: ReviewFallbackMode }>,
+  patch: Partial<{
+    autoMode: boolean;
+    reviewFallbackMode: ReviewFallbackMode;
+    evalSessionCleanup: EvalSessionCleanupMode;
+  }>,
 ): SanitizedAutoGateConfig => {
   const paths = resolveConfigPaths(env);
   let existing: Record<string, unknown> = {};
@@ -322,6 +373,15 @@ export const updateConfigFile = (
   }
   if (patch.reviewFallbackMode === "native" || patch.reviewFallbackMode === "ntfy") {
     existing.reviewFallbackMode = patch.reviewFallbackMode;
+  }
+  if (patch.evalSessionCleanup === "export-and-delete" || patch.evalSessionCleanup === "archive") {
+    existing.evalSessionCleanup = patch.evalSessionCleanup;
+    if (isRecord(existing.opencode) && "evalSessionCleanup" in existing.opencode) {
+      existing.opencode = {
+        ...existing.opencode,
+        evalSessionCleanup: patch.evalSessionCleanup,
+      };
+    }
   }
 
   atomicWriteJson(paths.configPath, existing);
@@ -529,10 +589,16 @@ export const loadLiveRuntimes = (
       systemOneEnabled:
         typeof parsed.systemOneEnabled === "boolean" ? parsed.systemOneEnabled : false,
       systemOneMode: normalizeExecutionMode(parsed.systemOneMode),
-      evalLogFile:
-        typeof parsed.evalLogFile === "string" && parsed.evalLogFile.trim()
-          ? path.resolve(expandHomePath(parsed.evalLogFile.trim(), env))
+      evalDbFile:
+        typeof parsed.evalDbFile === "string" && parsed.evalDbFile.trim()
+          ? parsed.evalDbFile.trim() === ":memory:"
+            ? ":memory:"
+            : path.resolve(expandHomePath(parsed.evalDbFile.trim(), env))
           : "",
+      evalSessionCleanup: normalizeEvalSessionCleanup(
+        parsed.evalSessionCleanup,
+        "export-and-delete",
+      ),
       inFlight,
       lastVerdict: normalizeRuntimeLastVerdict(parsed.lastVerdict),
     });
@@ -594,6 +660,429 @@ const normalizeCascadeTrace = (raw: unknown): NormalizedCascadeTrace | undefined
   return Object.keys(trace).length > 0 ? trace : undefined;
 };
 
+const nonEmptyString = (val: unknown): string | undefined => {
+  if (typeof val !== "string") return undefined;
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+};
+
+const finiteNumberOrNull = (val: unknown): number | null => {
+  if (typeof val === "number" && Number.isFinite(val)) return val;
+  if (typeof val === "bigint") return Number(val);
+  return null;
+};
+
+const finiteIntOrNull = (val: unknown): number | null => {
+  const num = finiteNumberOrNull(val);
+  return num !== null ? Math.trunc(num) : null;
+};
+
+const formatModelRef = (provider: unknown, modelId: unknown): string | undefined => {
+  const id = nonEmptyString(modelId);
+  const prov = nonEmptyString(provider);
+  if (!id) return undefined;
+  if (prov && !id.startsWith(`${prov}/`)) {
+    return `${prov}/${id}`;
+  }
+  return id;
+};
+
+const parseCascadeJson = (
+  raw: unknown,
+  cascadeWinner?: unknown,
+  s2Aborted?: unknown,
+): NormalizedCascadeTrace | undefined => {
+  let trace: NormalizedCascadeTrace | undefined;
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      trace = normalizeCascadeTrace(parsed);
+    } catch {
+      trace = undefined;
+    }
+  }
+  const winner =
+    cascadeWinner === "system1" || cascadeWinner === "system2" ? cascadeWinner : undefined;
+  if (trace) {
+    if (!trace.winner && winner) {
+      trace.winner = winner;
+    }
+    if (trace.s2Aborted === undefined && typeof s2Aborted === "number" && s2Aborted !== 0) {
+      trace.s2Aborted = true;
+    }
+    return trace;
+  }
+  if (winner) {
+    return {
+      winner,
+      ...(typeof s2Aborted === "number" && s2Aborted !== 0 ? { s2Aborted: true } : {}),
+    };
+  }
+  return undefined;
+};
+
+const isMissingS2TableError = (err: unknown): boolean => {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return msg.includes("no such table") && msg.includes("s2_sessions");
+};
+
+const isMissingPromptTemplateTableError = (err: unknown): boolean => {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return msg.includes("no such table") && msg.includes("prompt_templates");
+};
+
+const escapeSqlLikePattern = (term: string): string => {
+  const escaped = term.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
+  return `%${escaped}%`;
+};
+
+const withReadonlyDb = <T>(dbPath: string, fallback: T, fn: (db: DatabaseSync) => T): T => {
+  const trimmed = dbPath.trim();
+  if (!trimmed || trimmed === ":memory:") return fallback;
+
+  try {
+    if (!fs.existsSync(trimmed)) return fallback;
+    const stat = fs.statSync(trimmed);
+    if (!stat.isFile() || stat.size <= 0) return fallback;
+  } catch {
+    return fallback;
+  }
+
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(trimmed, {
+      readOnly: true,
+      timeout: EVAL_STORE_BUSY_TIMEOUT_MS,
+    });
+    db.exec(`PRAGMA busy_timeout = ${EVAL_STORE_BUSY_TIMEOUT_MS};`);
+    return fn(db);
+  } catch {
+    return fallback;
+  } finally {
+    if (db && db.isOpen) {
+      try {
+        db.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }
+};
+
+const rowToNormalizedEvalEntry = (row: Record<string, SQLOutputValue>): NormalizedEvalEntry => {
+  const commandString = typeof row.command_string === "string" ? row.command_string : "";
+  const targetPath = nonEmptyString(row.target_path);
+  const commandPreview = formatCommandPreview(commandString || targetPath || "");
+  const s2SessionID = nonEmptyString(row.s2_session_id);
+  const actionId = nonEmptyString(row.action_id);
+  const workspaceRoot = nonEmptyString(row.workspace_root);
+  const userPrompt = nonEmptyString(row.user_prompt);
+  const error = nonEmptyString(row.error);
+  const reasoning = nonEmptyString(row.reasoning) ?? error;
+  const thinking = nonEmptyString(row.thinking);
+  const riskLevel = nonEmptyString(row.risk_level);
+  const userAuthorization = nonEmptyString(row.user_authorization);
+  const model = formatModelRef(row.model_provider, row.model_id);
+  const promptTokens = finiteIntOrNull(row.prompt_tokens);
+  const outputTokens = finiteIntOrNull(row.output_tokens);
+  const reasoningTokens = finiteIntOrNull(row.reasoning_tokens);
+  const cost = finiteNumberOrNull(row.cost);
+  const attempts = finiteIntOrNull(row.attempts);
+  const s2AbortedInt = finiteIntOrNull(row.s2_aborted);
+  const s2Aborted = s2AbortedInt !== null && s2AbortedInt !== 0;
+  const sourceOrigin = nonEmptyString(row.source_origin);
+  const hasS2Session = Boolean(finiteIntOrNull(row.has_s2_session));
+  const cascade = parseCascadeJson(row.cascade_json, row.cascade_winner, row.s2_aborted);
+
+  return {
+    id: String(row.id ?? ""),
+    timestamp: finiteIntOrNull(row.timestamp) ?? 0,
+    sessionID: typeof row.session_id === "string" ? row.session_id.trim() : "",
+    ...(s2SessionID ? { s2SessionID } : {}),
+    ...(actionId ? { actionId } : {}),
+    toolName: nonEmptyString(row.tool_name) ?? "permission",
+    commandString,
+    commandPreview,
+    ...(targetPath ? { targetPath } : {}),
+    ...(workspaceRoot ? { workspaceRoot } : {}),
+    ...(userPrompt ? { userPrompt } : {}),
+    ...(reasoning ? { reasoning } : {}),
+    ...(thinking ? { thinking } : {}),
+    verdict: normalizeVerdict(row.verdict) ?? "UNSURE",
+    ...(riskLevel ? { riskLevel } : {}),
+    ...(userAuthorization ? { userAuthorization } : {}),
+    durationMs: Math.max(0, finiteIntOrNull(row.duration_ms) ?? 0),
+    sourceFormat: nonEmptyString(row.source_format) ?? "opencode",
+    ...(model ? { model } : {}),
+    ...(promptTokens !== null ? { promptTokens } : {}),
+    ...(outputTokens !== null ? { outputTokens } : {}),
+    ...(reasoningTokens !== null ? { reasoningTokens } : {}),
+    ...(cost !== null ? { cost } : {}),
+    ...(attempts !== null ? { attempts } : {}),
+    ...(error ? { error } : {}),
+    ...(s2Aborted ? { s2Aborted } : {}),
+    ...(sourceOrigin ? { sourceOrigin } : {}),
+    hasS2Session,
+    ...(cascade ? { cascade } : {}),
+  };
+};
+
+export interface EvalQueryOptions {
+  sessionId?: string | null;
+  verdict?: string | null;
+  query?: string | null;
+  limit?: number;
+}
+
+const queryEvaluationsWithDb = (
+  db: DatabaseSync,
+  options: EvalQueryOptions = {},
+): NormalizedEvalEntry[] => {
+  const clauses: string[] = [];
+  const params: SQLInputValue[] = [];
+
+  const sessionId = nonEmptyString(options.sessionId);
+  if (sessionId) {
+    clauses.push("e.session_id = ?");
+    params.push(sessionId);
+  }
+
+  const verdict = options.verdict ? normalizeVerdict(options.verdict) : null;
+  if (verdict) {
+    clauses.push("e.verdict = ?");
+    params.push(verdict);
+  }
+
+  const searchTerm = nonEmptyString(options.query);
+  if (searchTerm) {
+    const pattern = escapeSqlLikePattern(searchTerm);
+    clauses.push(
+      `(
+        LOWER(e.tool_name) LIKE LOWER(?) ESCAPE '\\'
+        OR LOWER(e.command_string) LIKE LOWER(?) ESCAPE '\\'
+        OR LOWER(COALESCE(e.target_path, '')) LIKE LOWER(?) ESCAPE '\\'
+        OR LOWER(e.user_prompt) LIKE LOWER(?) ESCAPE '\\'
+        OR LOWER(COALESCE(e.reasoning, '')) LIKE LOWER(?) ESCAPE '\\'
+        OR LOWER(COALESCE(e.thinking, '')) LIKE LOWER(?) ESCAPE '\\'
+        OR LOWER(e.session_id) LIKE LOWER(?) ESCAPE '\\'
+        OR LOWER(COALESCE(e.s2_session_id, '')) LIKE LOWER(?) ESCAPE '\\'
+        OR LOWER(COALESCE(e.model_provider || '/' || e.model_id, e.model_id, '')) LIKE LOWER(?) ESCAPE '\\'
+        OR LOWER(COALESCE(e.error, '')) LIKE LOWER(?) ESCAPE '\\'
+      )`,
+    );
+    params.push(
+      pattern,
+      pattern,
+      pattern,
+      pattern,
+      pattern,
+      pattern,
+      pattern,
+      pattern,
+      pattern,
+      pattern,
+    );
+  }
+
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  const rawLimit =
+    typeof options.limit === "number" && Number.isFinite(options.limit) && options.limit > 0
+      ? Math.trunc(options.limit)
+      : EVAL_MAX_ENTRIES;
+  const limit = Math.max(1, Math.min(1000, rawLimit));
+
+  const queryParams = [...params, limit];
+  try {
+    const rows = db
+      .prepare(
+        `SELECT
+           e.*,
+           CASE WHEN s.s2_session_id IS NOT NULL THEN 1 ELSE 0 END AS has_s2_session
+         FROM evaluations e
+         LEFT JOIN s2_sessions s ON s.s2_session_id = e.s2_session_id
+         ${whereSql}
+         ORDER BY e.timestamp DESC, e.rowid DESC
+         LIMIT ?`,
+      )
+      .all(...queryParams);
+    return rows.map((row) => rowToNormalizedEvalEntry(row));
+  } catch (err) {
+    if (!isMissingS2TableError(err)) {
+      throw err;
+    }
+    const rows = db
+      .prepare(
+        `SELECT e.*, 0 AS has_s2_session
+         FROM evaluations e
+         ${whereSql}
+         ORDER BY e.timestamp DESC, e.rowid DESC
+         LIMIT ?`,
+      )
+      .all(...queryParams);
+    return rows.map((row) => rowToNormalizedEvalEntry(row));
+  }
+};
+
+export const queryEvaluations = (
+  dbPath: string,
+  options: EvalQueryOptions = {},
+): NormalizedEvalEntry[] => {
+  return withReadonlyDb(dbPath, [], (db) => queryEvaluationsWithDb(db, options));
+};
+
+const parseToolInputValue = (val: unknown): unknown => {
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (
+      (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+      (trimmed.startsWith("[") && trimmed.endsWith("]"))
+    ) {
+      try {
+        return JSON.parse(trimmed) as unknown;
+      } catch {
+        return val;
+      }
+    }
+    return val;
+  }
+  return val;
+};
+
+const extractModelFromRecord = (raw: unknown): string | undefined => {
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    return raw.trim();
+  }
+  if (!isRecord(raw)) return undefined;
+  const modelVal = raw.model;
+  if (typeof modelVal === "string" && modelVal.trim().length > 0) {
+    return modelVal.trim();
+  }
+  if (isRecord(modelVal)) {
+    const formatted = formatModelRef(
+      modelVal.providerID ?? modelVal.providerId ?? modelVal.provider,
+      modelVal.id ?? modelVal.modelID ?? modelVal.modelId,
+    );
+    if (formatted) return formatted;
+  }
+  const direct = formatModelRef(
+    raw.providerID ?? raw.providerId ?? raw.modelProvider,
+    raw.modelID ?? raw.modelId,
+  );
+  if (direct) return direct;
+  if (isRecord(raw.info)) {
+    return extractModelFromRecord(raw.info);
+  }
+  return undefined;
+};
+
+const pickToolOutput = (...candidates: unknown[]): unknown => {
+  for (const val of candidates) {
+    if (val === undefined || val === null) continue;
+    if (typeof val === "string" && val.length === 0) continue;
+    return val;
+  }
+  return undefined;
+};
+
+const extractPartsContent = (
+  parts: readonly unknown[],
+): {
+  textSegments: string[];
+  reasoningSegments: string[];
+  toolCalls: AutoGateS2ToolCall[];
+} => {
+  const textSegments: string[] = [];
+  const reasoningSegments: string[] = [];
+  const toolCalls: AutoGateS2ToolCall[] = [];
+
+  for (const item of parts) {
+    if (typeof item === "string") {
+      if (item.trim().length > 0) {
+        textSegments.push(item);
+      }
+      continue;
+    }
+    if (!isRecord(item)) continue;
+
+    const partType = typeof item.type === "string" ? item.type.toLowerCase() : "";
+    const fn = isRecord(item.function) ? item.function : undefined;
+    const state = isRecord(item.state) ? item.state : undefined;
+
+    if (partType === "reasoning" || partType === "thinking" || partType === "reasoning_text") {
+      const thought =
+        nonEmptyString(item.text) ??
+        nonEmptyString(item.thinking) ??
+        nonEmptyString(item.reasoning) ??
+        nonEmptyString(item.reasoning_content);
+      if (thought && !reasoningSegments.includes(thought)) {
+        reasoningSegments.push(thought);
+      }
+      continue;
+    }
+
+    const isToolPart =
+      partType === "tool" ||
+      partType === "tool_use" ||
+      partType === "toolcall" ||
+      partType === "tool_call" ||
+      typeof item.tool === "string" ||
+      Boolean(fn) ||
+      (typeof item.name === "string" &&
+        partType !== "text" &&
+        partType !== "input_text" &&
+        partType !== "output_text" &&
+        partType !== "tool_result");
+
+    if (isToolPart) {
+      const name =
+        nonEmptyString(item.tool) ??
+        nonEmptyString(item.name) ??
+        nonEmptyString(fn?.name) ??
+        "tool";
+      const id = nonEmptyString(item.callID) ?? nonEmptyString(item.id);
+      const status = nonEmptyString(state?.status) ?? nonEmptyString(item.status);
+      const rawInput =
+        state?.input ??
+        item.input ??
+        item.args ??
+        item.arguments ??
+        fn?.arguments ??
+        fn?.args;
+      const rawOutput = pickToolOutput(state?.output, state?.error, item.output, item.result);
+
+      toolCalls.push({
+        ...(id ? { id } : {}),
+        name,
+        ...(status ? { status } : {}),
+        ...(rawInput !== undefined ? { input: parseToolInputValue(rawInput) } : {}),
+        ...(rawOutput !== undefined ? { output: parseToolInputValue(rawOutput) } : {}),
+      });
+      continue;
+    }
+
+    if (partType === "tool_result") {
+      const output = item.output ?? item.content ?? item.text;
+      const id = nonEmptyString(item.tool_use_id) ?? nonEmptyString(item.callID);
+      if (output !== undefined) {
+        const match = id ? toolCalls.find((tc) => tc.id === id) : undefined;
+        if (match && match.output === undefined) {
+          match.output = parseToolInputValue(output);
+        } else {
+          textSegments.push(typeof output === "string" ? output : JSON.stringify(output));
+        }
+      }
+      continue;
+    }
+
+    const txt = nonEmptyString(item.text) ?? nonEmptyString(item.content);
+    if (txt) {
+      textSegments.push(txt);
+    }
+  }
+
+  return { textSegments, reasoningSegments, toolCalls };
+};
+
 const parseTimestampMs = (raw: unknown): number | null => {
   if (typeof raw === "number" && Number.isFinite(raw)) return raw;
   if (typeof raw === "string" && raw.trim().length > 0) {
@@ -605,196 +1094,334 @@ const parseTimestampMs = (raw: unknown): number | null => {
   return null;
 };
 
-export const normalizeEvalLogEntry = (raw: unknown, index: number): NormalizedEvalEntry | null => {
+const normalizeS2Message = (raw: unknown): AutoGateS2Message | null => {
   if (!isRecord(raw)) return null;
+  const info = isRecord(raw.info) ? raw.info : undefined;
+  const role =
+    nonEmptyString(raw.role) ??
+    nonEmptyString(info?.role) ??
+    nonEmptyString(raw.type) ??
+    "unknown";
 
-  const isOmp = isRecord(raw.action) || isRecord(raw.decision);
-  const timestamp = parseTimestampMs(raw.timestamp) ?? 0;
+  const combinedParts: unknown[] = [
+    ...(Array.isArray(raw.parts) ? raw.parts : []),
+    ...(Array.isArray(raw.content) ? raw.content : []),
+    ...(Array.isArray(raw.tool_calls) ? raw.tool_calls : []),
+  ];
 
-  if (isOmp) {
-    const action = isRecord(raw.action) ? raw.action : {};
-    const decision = isRecord(raw.decision) ? raw.decision : {};
-    const inference = isRecord(raw.inference) ? raw.inference : {};
-    const modelObj = isRecord(raw.model) ? raw.model : {};
+  const { textSegments, reasoningSegments, toolCalls } = extractPartsContent(combinedParts);
 
-    const verdict = normalizeVerdict(decision.verdict ?? raw.verdict);
-    if (!verdict) return null;
-
-    const toolName =
-      (typeof action.toolName === "string" && action.toolName.trim()) ||
-      (typeof raw.toolName === "string" && raw.toolName.trim()) ||
-      "tool";
-    const commandRaw =
-      (typeof action.command === "string" && action.command) ||
-      (typeof action.targetPath === "string" && action.targetPath) ||
-      (typeof raw.commandString === "string" && raw.commandString) ||
-      "";
-    const sessionID =
-      (typeof action.sessionID === "string" && action.sessionID.trim()) ||
-      (typeof raw.sessionID === "string" && raw.sessionID.trim()) ||
-      "";
-    const reasoning =
-      (typeof decision.reason === "string" && decision.reason.trim()) ||
-      (typeof inference.thinking === "string" && inference.thinking.trim()) ||
-      (typeof raw.error === "string" && raw.error.trim()) ||
-      undefined;
-    const riskLevel =
-      (typeof decision.riskLevel === "string" && decision.riskLevel.trim()) ||
-      (typeof decision.risk_level === "string" && decision.risk_level.trim()) ||
-      undefined;
-    const userAuthorization =
-      (typeof decision.userAuthorization === "string" && decision.userAuthorization.trim()) ||
-      (typeof decision.user_authorization === "string" && decision.user_authorization.trim()) ||
-      undefined;
-    const durationMs =
-      typeof inference.durationMs === "number" && Number.isFinite(inference.durationMs)
-        ? Math.max(0, Math.round(inference.durationMs))
-        : 0;
-    const modelId = typeof modelObj.id === "string" ? modelObj.id.trim() : "";
-    const modelProvider = typeof modelObj.provider === "string" ? modelObj.provider.trim() : "";
-    const model = modelId
-      ? modelProvider
-        ? `${modelProvider}/${modelId}`
-        : modelId
-      : undefined;
-    const id =
-      (typeof action.id === "string" && action.id.trim()) ||
-      `omp-${timestamp}-${index}`;
-
-    return {
-      id,
-      timestamp,
-      sessionID,
-      toolName,
-      commandString: commandRaw,
-      commandPreview: formatCommandPreview(commandRaw),
-      ...(typeof raw.userPrompt === "string" && raw.userPrompt.trim()
-        ? { userPrompt: raw.userPrompt.trim() }
-        : {}),
-      ...(reasoning ? { reasoning } : {}),
-      verdict,
-      ...(riskLevel ? { riskLevel } : {}),
-      ...(userAuthorization ? { userAuthorization } : {}),
-      durationMs,
-      sourceFormat: "omp",
-      ...(model ? { model } : {}),
-      ...(normalizeCascadeTrace(raw.cascade) ? { cascade: normalizeCascadeTrace(raw.cascade) } : {}),
-    };
+  const directText =
+    nonEmptyString(raw.text) ?? (typeof raw.content === "string" ? nonEmptyString(raw.content) : undefined);
+  if (directText && !textSegments.includes(directText)) {
+    textSegments.unshift(directText);
   }
 
-  // OpenCode flat JSONL format
-  const verdict = normalizeVerdict(raw.verdict);
-  if (!verdict) return null;
+  const directReasoningCandidates = [
+    nonEmptyString(raw.reasoning),
+    nonEmptyString(raw.thinking),
+    nonEmptyString(raw.reasoning_content),
+    nonEmptyString(info?.reasoning),
+    nonEmptyString(info?.thinking),
+  ];
+  for (const candidate of directReasoningCandidates) {
+    if (candidate && !reasoningSegments.includes(candidate)) {
+      reasoningSegments.push(candidate);
+    }
+  }
 
-  const toolName =
-    (typeof raw.toolName === "string" && raw.toolName.trim()) || "permission";
-  const commandRaw =
-    typeof raw.commandString === "string"
-      ? raw.commandString
-      : raw.commandString !== undefined
-        ? JSON.stringify(raw.commandString)
-        : "";
-  const sessionID = typeof raw.sessionID === "string" ? raw.sessionID.trim() : "";
-  const reasoning =
-    (typeof raw.reasoning === "string" && raw.reasoning.trim()) ||
-    (typeof raw.reason === "string" && raw.reason.trim()) ||
+  const model = extractModelFromRecord(raw);
+  const timeObj = info && isRecord(info.time) ? info.time : undefined;
+  const timestamp =
+    parseTimestampMs(raw.timestamp) ??
+    parseTimestampMs(timeObj?.created) ??
+    parseTimestampMs(raw.createdAt) ??
     undefined;
-  const userPrompt =
-    typeof raw.userPrompt === "string" && raw.userPrompt.trim()
-      ? raw.userPrompt.trim()
-      : undefined;
-  const riskLevel =
-    (typeof raw.risk_level === "string" && raw.risk_level.trim()) ||
-    (typeof raw.riskLevel === "string" && raw.riskLevel.trim()) ||
-    undefined;
-  const userAuthorization =
-    (typeof raw.user_authorization === "string" && raw.user_authorization.trim()) ||
-    (typeof raw.userAuthorization === "string" && raw.userAuthorization.trim()) ||
-    undefined;
-  const durationMs =
-    typeof raw.durationMs === "number" && Number.isFinite(raw.durationMs)
-      ? Math.max(0, Math.round(raw.durationMs))
-      : 0;
-  const cascade = normalizeCascadeTrace(raw.cascade);
+
+  const text = textSegments.length > 0 ? textSegments.join("\n") : undefined;
+  const reasoning = reasoningSegments.length > 0 ? reasoningSegments.join("\n") : undefined;
 
   return {
-    id: `oc-${timestamp}-${index}`,
-    timestamp,
-    sessionID,
-    toolName,
-    commandString: commandRaw,
-    commandPreview: formatCommandPreview(commandRaw),
-    ...(userPrompt ? { userPrompt } : {}),
+    role,
+    ...(text ? { text } : {}),
     ...(reasoning ? { reasoning } : {}),
-    verdict,
-    ...(riskLevel ? { riskLevel } : {}),
-    ...(userAuthorization ? { userAuthorization } : {}),
-    durationMs,
-    sourceFormat: "opencode",
-    ...(cascade ? { cascade } : {}),
+    ...(toolCalls.length > 0 ? { toolCalls } : {}),
+    ...(model ? { model } : {}),
+    ...(timestamp !== undefined ? { timestamp } : {}),
   };
 };
 
-export const readRecentEvaluations = (
-  logFilePath: string,
-  maxBytes: number = EVAL_TAIL_MAX_BYTES,
-  maxEntries: number = EVAL_MAX_ENTRIES,
-): NormalizedEvalEntry[] => {
-  if (!logFilePath || !fs.existsSync(logFilePath)) return [];
+const parseS2Payload = (
+  payload: unknown,
+): {
+  info?: Record<string, unknown>;
+  messages: AutoGateS2Message[];
+  toolCalls: AutoGateS2ToolCall[];
+  userPrompt?: string;
+  codingUserPrompt?: string;
+  subagentPrompt?: string;
+  reasoning?: string;
+  error?: string;
+  durationMs?: number;
+} => {
+  if (!isRecord(payload)) {
+    return {
+      messages: [],
+      toolCalls: [],
+      ...(typeof payload === "string" && payload.trim() ? { reasoning: payload.trim() } : {}),
+    };
+  }
 
-  let fd: number | null = null;
-  try {
-    const stat = fs.statSync(logFilePath);
-    if (!stat.isFile() || stat.size <= 0) return [];
+  const info = isRecord(payload.info) ? payload.info : undefined;
+  const rawMessages = Array.isArray(payload.messages) ? payload.messages : [];
+  const messages: AutoGateS2Message[] = [];
+  const toolCalls: AutoGateS2ToolCall[] = [];
+  const reasoningSegments: string[] = [];
 
-    const readBytes = Math.min(stat.size, maxBytes);
-    const startOffset = stat.size - readBytes;
-    const buffer = Buffer.allocUnsafe(readBytes);
-
-    fd = fs.openSync(logFilePath, "r");
-    let bytesReadTotal = 0;
-    while (bytesReadTotal < readBytes) {
-      const n = fs.readSync(fd, buffer, bytesReadTotal, readBytes - bytesReadTotal, startOffset + bytesReadTotal);
-      if (n <= 0) break;
-      bytesReadTotal += n;
+  for (const rawMsg of rawMessages) {
+    const normalized = normalizeS2Message(rawMsg);
+    if (!normalized) continue;
+    messages.push(normalized);
+    if (normalized.toolCalls) {
+      toolCalls.push(...normalized.toolCalls);
     }
-
-    let text = buffer.subarray(0, bytesReadTotal).toString("utf8");
-    if (startOffset > 0) {
-      const firstNewline = text.indexOf("\n");
-      if (firstNewline === -1) return [];
-      text = text.slice(firstNewline + 1);
+    if (normalized.reasoning && !reasoningSegments.includes(normalized.reasoning)) {
+      reasoningSegments.push(normalized.reasoning);
     }
+  }
 
-    const lines = text.split(/\r?\n/);
-    const normalized: NormalizedEvalEntry[] = [];
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i]?.trim();
-      if (!line) continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      const entry = normalizeEvalLogEntry(parsed, i);
-      if (entry) normalized.push(entry);
-    }
-
-    const sliced = normalized.slice(-maxEntries);
-    sliced.reverse();
-    return sliced;
-  } catch {
-    return [];
-  } finally {
-    if (fd !== null) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // Ignore close errors
+  if (Array.isArray(payload.capturedParts) && payload.capturedParts.length > 0) {
+    const cap = extractPartsContent(payload.capturedParts);
+    const hasAssistant = messages.some((m) => m.role === "assistant");
+    if (!hasAssistant || (toolCalls.length === 0 && cap.toolCalls.length > 0)) {
+      const capText = cap.textSegments.length > 0 ? cap.textSegments.join("\n") : undefined;
+      const capReasoning =
+        cap.reasoningSegments.length > 0 ? cap.reasoningSegments.join("\n") : undefined;
+      if (capText || capReasoning || cap.toolCalls.length > 0) {
+        messages.push({
+          role: "assistant",
+          ...(capText ? { text: capText } : {}),
+          ...(capReasoning ? { reasoning: capReasoning } : {}),
+          ...(cap.toolCalls.length > 0 ? { toolCalls: cap.toolCalls } : {}),
+        });
+        toolCalls.push(...cap.toolCalls);
+        if (capReasoning && !reasoningSegments.includes(capReasoning)) {
+          reasoningSegments.push(capReasoning);
+        }
       }
     }
   }
+
+  const firstUserMsg = messages.find((m) => m.role === "user");
+  const userPrompt = nonEmptyString(payload.capturedUserPrompt) ?? firstUserMsg?.text;
+  const codingUserPrompt = nonEmptyString(payload.codingUserPrompt);
+  const subagentPrompt = nonEmptyString(payload.subagentPrompt);
+
+  const payloadThinking = nonEmptyString(payload.thinking);
+  if (payloadThinking && !reasoningSegments.includes(payloadThinking)) {
+    reasoningSegments.unshift(payloadThinking);
+  }
+  const verdictObj = isRecord(payload.verdict) ? payload.verdict : undefined;
+  const verdictReason = nonEmptyString(verdictObj?.reason);
+  const reasoning =
+    reasoningSegments.length > 0 ? reasoningSegments.join("\n\n") : verdictReason;
+
+  const error = nonEmptyString(payload.error);
+  const durationMs = finiteIntOrNull(payload.durationMs) ?? undefined;
+
+  return {
+    ...(info ? { info } : {}),
+    messages,
+    toolCalls,
+    ...(userPrompt ? { userPrompt } : {}),
+    ...(codingUserPrompt ? { codingUserPrompt } : {}),
+    ...(subagentPrompt ? { subagentPrompt } : {}),
+    ...(reasoning ? { reasoning } : {}),
+    ...(error ? { error } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+  };
+};
+
+export const getEvaluationDetail = (
+  dbPath: string,
+  idOrS2SessionId: string,
+): AutoGateEvalDetail | null => {
+  const cleanKey = nonEmptyString(idOrS2SessionId);
+  if (!cleanKey) return null;
+
+  return withReadonlyDb<AutoGateEvalDetail | null>(dbPath, null, (db) => {
+    let evalRow: Record<string, SQLOutputValue> | undefined;
+    try {
+      evalRow = db
+        .prepare(
+          `SELECT
+             e.*,
+             CASE WHEN s.s2_session_id IS NOT NULL THEN 1 ELSE 0 END AS has_s2_session
+           FROM evaluations e
+           LEFT JOIN s2_sessions s ON s.s2_session_id = e.s2_session_id
+           WHERE e.id = ? OR e.s2_session_id = ?
+           ORDER BY CASE WHEN e.id = ? THEN 0 ELSE 1 END
+           LIMIT 1`,
+        )
+        .get(cleanKey, cleanKey, cleanKey);
+    } catch (err) {
+      if (!isMissingS2TableError(err)) throw err;
+      evalRow = db
+        .prepare(
+          `SELECT e.*, 0 AS has_s2_session
+           FROM evaluations e
+           WHERE e.id = ? OR e.s2_session_id = ?
+           ORDER BY CASE WHEN e.id = ? THEN 0 ELSE 1 END
+           LIMIT 1`,
+        )
+        .get(cleanKey, cleanKey, cleanKey);
+    }
+
+    if (!evalRow) return null;
+    const evaluation = rowToNormalizedEvalEntry(evalRow);
+
+    if (!evaluation.s2SessionID) {
+      return {
+        evaluation,
+        s2Session: null,
+      };
+    }
+
+    let s2Row: Record<string, SQLOutputValue> | undefined;
+    try {
+      s2Row = db
+        .prepare(
+          `SELECT
+             s.s2_session_id, s.target_session_id, s.title, s.agent, s.directory,
+             s.status, s.template_hash, s.model_id, s.model_provider,
+             s.prompt_tokens, s.output_tokens, s.reasoning_tokens,
+             s.cache_read_tokens, s.cache_write_tokens, s.cost,
+             s.message_count, s.created_at, s.updated_at, s.archived_at,
+             s.payload_zstd, s.raw_bytes, s.compressed_bytes,
+             pt.system_prompt AS template_system_prompt,
+             pt.agent_config AS template_agent_config
+           FROM s2_sessions s
+           LEFT JOIN prompt_templates pt ON pt.hash = s.template_hash
+           WHERE s.s2_session_id = ?
+           LIMIT 1`,
+        )
+        .get(evaluation.s2SessionID);
+    } catch (err) {
+      if (isMissingS2TableError(err)) {
+        return { evaluation, s2Session: null };
+      }
+      if (!isMissingPromptTemplateTableError(err)) {
+        throw err;
+      }
+      s2Row = db
+        .prepare(
+          `SELECT
+             s2_session_id, target_session_id, title, agent, directory,
+             status, template_hash, model_id, model_provider,
+             prompt_tokens, output_tokens, reasoning_tokens,
+             cache_read_tokens, cache_write_tokens, cost,
+             message_count, created_at, updated_at, archived_at,
+             payload_zstd, raw_bytes, compressed_bytes,
+             NULL AS template_system_prompt,
+             NULL AS template_agent_config
+           FROM s2_sessions
+           WHERE s2_session_id = ?
+           LIMIT 1`,
+        )
+        .get(evaluation.s2SessionID);
+    }
+
+    if (!s2Row) {
+      return {
+        evaluation,
+        s2Session: null,
+      };
+    }
+
+    let parsedPayload: unknown = null;
+    let decompressError: string | undefined;
+    const rawBlob = s2Row.payload_zstd;
+    if (rawBlob instanceof Uint8Array && rawBlob.byteLength > 0) {
+      try {
+        const decompressed = zstdDecompressSync(rawBlob, {
+          maxOutputLength: MAX_S2_PAYLOAD_DECOMPRESSED_BYTES,
+        }).toString("utf8");
+        try {
+          parsedPayload = JSON.parse(decompressed) as unknown;
+        } catch {
+          parsedPayload = decompressed;
+        }
+      } catch (err) {
+        decompressError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    const extracted = parseS2Payload(parsedPayload);
+    const systemPrompt = nonEmptyString(s2Row.template_system_prompt);
+    const agentConfig = nonEmptyString(s2Row.template_agent_config);
+    const targetSessionID = nonEmptyString(s2Row.target_session_id);
+    const title = nonEmptyString(s2Row.title) ?? nonEmptyString(extracted.info?.title);
+    const agent = nonEmptyString(s2Row.agent) ?? nonEmptyString(extracted.info?.agent);
+    const directory =
+      nonEmptyString(s2Row.directory) ?? nonEmptyString(extracted.info?.directory);
+    const templateHash = nonEmptyString(s2Row.template_hash);
+    const model =
+      formatModelRef(s2Row.model_provider, s2Row.model_id) ??
+      extractModelFromRecord(extracted.info) ??
+      evaluation.model;
+
+    const promptTokens = finiteIntOrNull(s2Row.prompt_tokens) ?? evaluation.promptTokens;
+    const outputTokens = finiteIntOrNull(s2Row.output_tokens) ?? evaluation.outputTokens;
+    const reasoningTokens = finiteIntOrNull(s2Row.reasoning_tokens) ?? evaluation.reasoningTokens;
+    const cacheReadTokens = finiteIntOrNull(s2Row.cache_read_tokens);
+    const cacheWriteTokens = finiteIntOrNull(s2Row.cache_write_tokens);
+    const cost = finiteNumberOrNull(s2Row.cost) ?? evaluation.cost;
+    const createdAt = finiteIntOrNull(s2Row.created_at);
+    const updatedAt = finiteIntOrNull(s2Row.updated_at);
+    const archivedAt = finiteIntOrNull(s2Row.archived_at);
+    const messageCount = finiteIntOrNull(s2Row.message_count) ?? extracted.messages.length;
+    const error = decompressError
+      ? `Failed to decompress S2 payload: ${decompressError}`
+      : extracted.error ?? evaluation.error;
+
+    const s2Session: AutoGateS2SessionDetail = {
+      s2SessionID: String(s2Row.s2_session_id ?? evaluation.s2SessionID),
+      ...(targetSessionID ? { targetSessionID } : {}),
+      ...(title ? { title } : {}),
+      ...(agent ? { agent } : {}),
+      ...(directory ? { directory } : {}),
+      status: nonEmptyString(s2Row.status) ?? "completed",
+      ...(templateHash ? { templateHash } : {}),
+      ...(agentConfig ? { agentConfig } : {}),
+      ...(model ? { model } : {}),
+      ...(promptTokens !== null && promptTokens !== undefined ? { promptTokens } : {}),
+      ...(outputTokens !== null && outputTokens !== undefined ? { outputTokens } : {}),
+      ...(reasoningTokens !== null && reasoningTokens !== undefined ? { reasoningTokens } : {}),
+      ...(cacheReadTokens !== null ? { cacheReadTokens } : {}),
+      ...(cacheWriteTokens !== null ? { cacheWriteTokens } : {}),
+      ...(cost !== null && cost !== undefined ? { cost } : {}),
+      messageCount,
+      ...(createdAt !== null ? { createdAt } : {}),
+      ...(updatedAt !== null ? { updatedAt } : {}),
+      ...(archivedAt !== null ? { archivedAt } : {}),
+      rawBytes: finiteIntOrNull(s2Row.raw_bytes) ?? 0,
+      compressedBytes: finiteIntOrNull(s2Row.compressed_bytes) ?? 0,
+      ...(extracted.userPrompt ? { userPrompt: extracted.userPrompt } : {}),
+      ...(extracted.codingUserPrompt ? { codingUserPrompt: extracted.codingUserPrompt } : {}),
+      ...(extracted.subagentPrompt ? { subagentPrompt: extracted.subagentPrompt } : {}),
+      ...(extracted.reasoning ? { reasoning: extracted.reasoning } : {}),
+      ...(error ? { error } : {}),
+      ...(extracted.durationMs !== undefined ? { durationMs: extracted.durationMs } : {}),
+      messages: extracted.messages,
+      toolCalls: extracted.toolCalls,
+    };
+
+    return {
+      evaluation,
+      s2Session,
+      ...(systemPrompt ? { systemPrompt } : {}),
+    };
+  });
 };
 
 export const resolveSystemOneHealthUrl = (endpoint: string): string => {
@@ -887,7 +1514,81 @@ export class SystemOneHealthCache {
   }
 }
 
-export const computeEvalStats = (entries: readonly NormalizedEvalEntry[]): EvalStatsSummary => {
+const emptyEvalStats = (): EvalStatsSummary => ({
+  total: 0,
+  allow: 0,
+  block: 0,
+  unsure: 0,
+  avgLatencyMs: 0,
+  s1FastPathCount: 0,
+  s1FastPathPct: 0,
+  s2SessionCount: 0,
+  promptTemplateCount: 0,
+  totalPromptTokens: 0,
+  totalOutputTokens: 0,
+  totalReasoningTokens: 0,
+  totalCost: 0,
+});
+
+const computeEvalStatsWithDb = (db: DatabaseSync): EvalStatsSummary => {
+  const row = db
+    .prepare(
+      `SELECT
+         COUNT(*) AS total,
+         COALESCE(SUM(CASE WHEN verdict = 'ALLOW' THEN 1 ELSE 0 END), 0) AS allow_count,
+         COALESCE(SUM(CASE WHEN verdict = 'BLOCK' THEN 1 ELSE 0 END), 0) AS block_count,
+         COALESCE(SUM(CASE WHEN verdict = 'UNSURE' THEN 1 ELSE 0 END), 0) AS unsure_count,
+         COALESCE(SUM(duration_ms), 0) AS duration_sum,
+         COALESCE(SUM(CASE WHEN cascade_winner = 'system1' THEN 1 ELSE 0 END), 0) AS s1_fast_path_count,
+         COALESCE(SUM(prompt_tokens), 0) AS total_prompt_tokens,
+         COALESCE(SUM(output_tokens), 0) AS total_output_tokens,
+         COALESCE(SUM(reasoning_tokens), 0) AS total_reasoning_tokens,
+         COALESCE(SUM(cost), 0) AS total_cost
+       FROM evaluations`,
+    )
+    .get();
+
+  let s2SessionCount = 0;
+  try {
+    const s2Row = db.prepare("SELECT COUNT(*) AS cnt FROM s2_sessions").get();
+    s2SessionCount = finiteIntOrNull(s2Row?.cnt) ?? 0;
+  } catch {
+    s2SessionCount = 0;
+  }
+
+  let promptTemplateCount = 0;
+  try {
+    const tplRow = db.prepare("SELECT COUNT(*) AS cnt FROM prompt_templates").get();
+    promptTemplateCount = finiteIntOrNull(tplRow?.cnt) ?? 0;
+  } catch {
+    promptTemplateCount = 0;
+  }
+
+  const total = finiteIntOrNull(row?.total) ?? 0;
+  const allow = finiteIntOrNull(row?.allow_count) ?? 0;
+  const block = finiteIntOrNull(row?.block_count) ?? 0;
+  const unsure = finiteIntOrNull(row?.unsure_count) ?? 0;
+  const durationSum = finiteNumberOrNull(row?.duration_sum) ?? 0;
+  const s1FastPathCount = finiteIntOrNull(row?.s1_fast_path_count) ?? 0;
+
+  return {
+    total,
+    allow,
+    block,
+    unsure,
+    avgLatencyMs: total > 0 ? Math.round(durationSum / total) : 0,
+    s1FastPathCount,
+    s1FastPathPct: total > 0 ? Math.round((s1FastPathCount / total) * 100) : 0,
+    s2SessionCount,
+    promptTemplateCount,
+    totalPromptTokens: finiteIntOrNull(row?.total_prompt_tokens) ?? 0,
+    totalOutputTokens: finiteIntOrNull(row?.total_output_tokens) ?? 0,
+    totalReasoningTokens: finiteIntOrNull(row?.total_reasoning_tokens) ?? 0,
+    totalCost: finiteNumberOrNull(row?.total_cost) ?? 0,
+  };
+};
+
+const computeEvalStatsFromEntries = (entries: readonly NormalizedEvalEntry[]): EvalStatsSummary => {
   let allow = 0;
   let block = 0;
   let unsure = 0;
@@ -920,13 +1621,57 @@ export const computeEvalStats = (entries: readonly NormalizedEvalEntry[]): EvalS
   };
 };
 
+export function computeEvalStats(dbPath: string): EvalStatsSummary;
+export function computeEvalStats(entries: readonly NormalizedEvalEntry[]): EvalStatsSummary;
+export function computeEvalStats(
+  source: string | readonly NormalizedEvalEntry[],
+): EvalStatsSummary {
+  if (typeof source === "string") {
+    return withReadonlyDb(source, emptyEvalStats(), computeEvalStatsWithDb);
+  }
+  return computeEvalStatsFromEntries(source);
+}
+
 export const RECENT_SESSIONS_MAX = 12;
 export const SESSION_ITEMS_MAX = 8;
+
+export interface BuildRecentSessionsOptions {
+  now?: number;
+  trackerState?: OpenCodeTrackerState;
+  runtimes?: readonly LiveRuntimeState[];
+}
+
+const pickNewestDbEvalBySession = (
+  evaluations: readonly NormalizedEvalEntry[],
+): Map<string, NormalizedEvalEntry> => {
+  const map = new Map<string, NormalizedEvalEntry>();
+  for (const entry of evaluations) {
+    const sid = entry.sessionID.trim();
+    if (!sid) continue;
+    const prev = map.get(sid);
+    if (!prev) {
+      map.set(sid, entry);
+      continue;
+    }
+    const entryCompleted = evalCompletedAt(entry);
+    const prevCompleted = evalCompletedAt(prev);
+    if (
+      entryCompleted > prevCompleted ||
+      (entryCompleted === prevCompleted && entry.timestamp > prev.timestamp)
+    ) {
+      map.set(sid, entry);
+    }
+  }
+  return map;
+};
 
 export const buildRecentSessions = (
   evaluations: readonly NormalizedEvalEntry[],
   inFlight: readonly RuntimeInFlightItem[],
+  options: BuildRecentSessionsOptions = {},
 ): AutoGateSessionSummary[] => {
+  const now = options.now ?? Date.now();
+  const runtimes = options.runtimes ?? [];
   const bySession = new Map<
     string,
     { evals: NormalizedEvalEntry[]; inFlight: RuntimeInFlightItem[] }
@@ -953,9 +1698,32 @@ export const buildRecentSessions = (
     ensureBucket(sid).inFlight.push(item);
   }
 
+  for (const rt of runtimes) {
+    const sid = rt.lastVerdict?.sessionID?.trim();
+    if (sid && sid !== "default-session") {
+      ensureBucket(sid);
+    }
+  }
+
+  if (options.trackerState) {
+    for (const [sid, ses] of options.trackerState.sessions.entries()) {
+      if (
+        sid &&
+        sid !== "default-session" &&
+        ses.lastRuntimeVerdict &&
+        now - ses.lastRuntimeVerdict.timestamp <= MARK_STALE_WINDOW_MS
+      ) {
+        ensureBucket(sid);
+      }
+    }
+  }
+
   const summaries: AutoGateSessionSummary[] = [];
   for (const [sessionID, bucket] of bySession.entries()) {
-    const sortedEvals = [...bucket.evals].sort((a, b) => b.timestamp - a.timestamp);
+    const sortedEvals = [...bucket.evals].sort((a, b) => {
+      const diff = evalCompletedAt(b) - evalCompletedAt(a);
+      return diff !== 0 ? diff : b.timestamp - a.timestamp;
+    });
     const sortedInFlight = [...bucket.inFlight].sort((a, b) => {
       if (a.awaitingReview !== b.awaitingReview) {
         return a.awaitingReview ? -1 : 1;
@@ -966,6 +1734,12 @@ export const buildRecentSessions = (
     const stats = computeEvalStats(sortedEvals);
     const newestEval = sortedEvals[0];
     const newestInFlight = sortedInFlight[0];
+    const effectiveVerdict = resolveEffectiveSessionVerdict(
+      sessionID,
+      newestEval,
+      runtimes,
+      options.trackerState,
+    );
 
     let maxInFlightAt = 0;
     for (const item of sortedInFlight) {
@@ -973,7 +1747,11 @@ export const buildRecentSessions = (
         maxInFlightAt = item.startedAt;
       }
     }
-    const latestAt = Math.max(newestEval?.timestamp ?? 0, maxInFlightAt);
+    const latestAt = Math.max(
+      effectiveVerdict?.timestamp ?? 0,
+      newestEval?.timestamp ?? 0,
+      maxInFlightAt,
+    );
 
     let latestToolName = "permission";
     let latestCommandPreview = "";
@@ -984,6 +1762,12 @@ export const buildRecentSessions = (
       latestToolName = newestInFlight.toolName;
       latestCommandPreview =
         formatCommandPreview(newestInFlight.commandString ?? "") || newestInFlight.toolName;
+    } else if (effectiveVerdict?.fromRuntimeOnly) {
+      latestToolName = effectiveVerdict.toolName || newestEval?.toolName || "permission";
+      latestCommandPreview =
+        formatCommandPreview(effectiveVerdict.commandString ?? "") ||
+        newestEval?.commandPreview ||
+        latestToolName;
     } else if (newestEval) {
       latestToolName = newestEval.toolName;
       latestCommandPreview =
@@ -991,6 +1775,17 @@ export const buildRecentSessions = (
         formatCommandPreview(newestEval.commandString) ||
         newestEval.toolName;
     }
+
+    const openUnsureCount = countOpenUnsurePermissions(
+      sessionID,
+      sortedEvals,
+      options.trackerState,
+      now,
+      MARK_STALE_WINDOW_MS,
+    );
+    const latestVerdictActive = effectiveVerdict
+      ? isEvaluationActive(effectiveVerdict, options.trackerState, now, MARK_STALE_WINDOW_MS)
+      : false;
 
     summaries.push({
       sessionID,
@@ -1001,7 +1796,9 @@ export const buildRecentSessions = (
       unsureCount: stats.unsure,
       avgLatencyMs: stats.avgLatencyMs,
       s1FastPathPct: stats.s1FastPathPct,
-      latestVerdict: newestEval?.verdict ?? null,
+      latestVerdict: effectiveVerdict?.verdict ?? newestEval?.verdict ?? null,
+      latestVerdictActive,
+      openUnsureCount,
       latestToolName,
       latestCommandPreview,
       inFlightCount: sortedInFlight.length,
@@ -1036,6 +1833,17 @@ const selectMatchingRuntimes = (
   return matched.length > 0 ? matched : [...runtimes];
 };
 
+export const resolveEffectiveEvalDbFile = (
+  env: AutoGateEnv = process.env,
+  directory: string | null = null,
+  pidChecker: (pid: unknown) => boolean = isPidAlive,
+): string => {
+  const config = loadSanitizedConfig(env);
+  const allRuntimes = loadLiveRuntimes(env, pidChecker);
+  const relevantRuntimes = selectMatchingRuntimes(allRuntimes, directory);
+  return relevantRuntimes.find((rt) => rt.evalDbFile)?.evalDbFile || config.evalDbFile;
+};
+
 export interface BuildSnapshotOptions {
   env?: AutoGateEnv;
   directory?: string | null;
@@ -1045,6 +1853,8 @@ export interface BuildSnapshotOptions {
   healthCache?: SystemOneHealthCache;
   pidChecker?: (pid: unknown) => boolean;
   now?: number;
+  trackerState?: OpenCodeTrackerState;
+  includeSystemOneHealth?: boolean;
 }
 
 export const collectAutoGateSnapshot = async (
@@ -1057,10 +1867,49 @@ export const collectAutoGateSnapshot = async (
   const relevantRuntimes = selectMatchingRuntimes(allRuntimes, options.directory ?? null);
   const resetAt = readControlResetAt(env);
 
-  const effectiveEvalLogFile =
-    relevantRuntimes.find((rt) => rt.evalLogFile)?.evalLogFile || config.evalLogFile;
-  const allEvaluations = readRecentEvaluations(effectiveEvalLogFile);
-  const stats = computeEvalStats(allEvaluations);
+  const effectiveEvalDbFile =
+    relevantRuntimes.find((rt) => rt.evalDbFile)?.evalDbFile || config.evalDbFile;
+
+  const sessionFilter = nonEmptyString(options.sessionId);
+  const verdictFilter = options.verdict ? normalizeVerdict(options.verdict) : null;
+  const queryFilter = nonEmptyString(options.query);
+  const hasFilters = Boolean(sessionFilter || verdictFilter || queryFilter);
+
+  const dbSnapshot = withReadonlyDb(
+    effectiveEvalDbFile,
+    {
+      allEvaluations: [] as NormalizedEvalEntry[],
+      filteredEvaluations: [] as NormalizedEvalEntry[],
+      stats: emptyEvalStats(),
+    },
+    (db) => {
+      const allEvaluations = queryEvaluationsWithDb(db, { limit: EVAL_MAX_ENTRIES });
+      const filteredEvaluations = hasFilters
+        ? queryEvaluationsWithDb(db, {
+            sessionId: sessionFilter,
+            verdict: verdictFilter,
+            query: queryFilter,
+            limit: EVAL_MAX_ENTRIES,
+          })
+        : allEvaluations;
+      const stats = computeEvalStatsWithDb(db);
+      return { allEvaluations, filteredEvaluations, stats };
+    },
+  );
+
+  if (options.trackerState) {
+    const newestDbBySession = pickNewestDbEvalBySession(dbSnapshot.allEvaluations);
+    for (const [sid, newest] of newestDbBySession.entries()) {
+      if (newest.verdict === "ALLOW") {
+        recordObservedAllowVerdict(options.trackerState, sid, evalCompletedAt(newest));
+      }
+    }
+    for (const rt of relevantRuntimes) {
+      if (rt.lastVerdict?.sessionID) {
+        recordObservedRuntimeVerdict(options.trackerState, rt.lastVerdict);
+      }
+    }
+  }
 
   const s1Enabled =
     config.systemOne.enabled || relevantRuntimes.some((rt) => rt.systemOneEnabled);
@@ -1068,13 +1917,22 @@ export const collectAutoGateSnapshot = async (
     relevantRuntimes.find((rt) => rt.systemOneEnabled)?.systemOneMode ??
     config.systemOne.executionMode;
 
-  const healthCache = options.healthCache ?? new SystemOneHealthCache();
-  const systemOneHealth = await healthCache.check(
-    s1Enabled,
-    s1Mode,
-    config.systemOne.endpoint,
-    now,
-  );
+  const systemOneHealth: SystemOneHealthState =
+    options.includeSystemOneHealth === false
+      ? {
+          enabled: s1Enabled,
+          mode: s1Mode,
+          endpoint: config.systemOne.endpoint,
+          healthUrl: resolveSystemOneHealthUrl(config.systemOne.endpoint),
+          reachable: false,
+          checkedAt: now,
+        }
+      : await (options.healthCache ?? new SystemOneHealthCache()).check(
+          s1Enabled,
+          s1Mode,
+          config.systemOne.endpoint,
+          now,
+        );
 
   let consecutiveBlocks = 0;
   let threshold = config.consecutiveBlockThreshold;
@@ -1095,33 +1953,17 @@ export const collectAutoGateSnapshot = async (
   const inFlight: RuntimeInFlightItem[] = [];
   for (const rt of relevantRuntimes) {
     for (const item of rt.inFlight) {
-      inFlight.push(item);
+      if (!isInFlightItemResolved(item, options.trackerState)) {
+        inFlight.push(item);
+      }
     }
   }
 
-  let filtered = allEvaluations;
-  const sessionFilter = options.sessionId?.trim();
-  if (sessionFilter) {
-    filtered = filtered.filter((e) => e.sessionID === sessionFilter);
-  }
-  const verdictFilter = options.verdict ? normalizeVerdict(options.verdict) : null;
-  if (verdictFilter) {
-    filtered = filtered.filter((e) => e.verdict === verdictFilter);
-  }
-  const q = options.query?.trim().toLowerCase();
-  if (q) {
-    filtered = filtered.filter(
-      (e) =>
-        e.toolName.toLowerCase().includes(q) ||
-        e.commandPreview.toLowerCase().includes(q) ||
-        e.commandString.toLowerCase().includes(q) ||
-        (e.reasoning?.toLowerCase().includes(q) ?? false) ||
-        (e.userPrompt?.toLowerCase().includes(q) ?? false) ||
-        e.sessionID.toLowerCase().includes(q),
-    );
-  }
-
-  const recentSessions = buildRecentSessions(allEvaluations, inFlight);
+  const recentSessions = buildRecentSessions(dbSnapshot.allEvaluations, inFlight, {
+    now,
+    trackerState: options.trackerState,
+    runtimes: relevantRuntimes,
+  });
 
   return {
     generatedAt: now,
@@ -1130,8 +1972,8 @@ export const collectAutoGateSnapshot = async (
     breaker,
     systemOneHealth,
     inFlight,
-    stats,
-    evaluations: filtered,
+    stats: dbSnapshot.stats,
+    evaluations: dbSnapshot.filteredEvaluations,
     recentSessions,
   };
 };
@@ -1184,6 +2026,22 @@ export const buildStatusView = (snapshot: AutoGateStateSnapshot): GuestStatusVie
       options: [
         { value: "ntfy", label: "ntfy" },
         { value: "native", label: "native" },
+      ],
+    },
+  });
+
+  rows.push({
+    kind: "line",
+    id: "cleanup",
+    label: "S2 Cleanup",
+    content: {
+      kind: "segmented",
+      id: "set-cleanup",
+      label: "S2 cleanup mode",
+      value: config.evalSessionCleanup,
+      options: [
+        { value: "export-and-delete", label: "delete" },
+        { value: "archive", label: "archive" },
       ],
     },
   });
@@ -1320,48 +2178,33 @@ export const computeSessionMarks = (
   snapshot: AutoGateStateSnapshot,
   previouslyMarkedSessionIds: Iterable<string>,
   now: number = Date.now(),
+  trackerState?: OpenCodeTrackerState,
 ): Map<string, ServiceMark | null> => {
   const prevSet = new Set(previouslyMarkedSessionIds);
   const result = new Map<string, ServiceMark | null>();
   const awaitingSessions = new Set<string>();
 
   for (const item of snapshot.inFlight) {
-    if (item.sessionID && item.awaitingReview) {
+    if (item.sessionID && item.awaitingReview && !isInFlightItemResolved(item, trackerState)) {
       awaitingSessions.add(item.sessionID);
     }
   }
 
-  const latestBySession = new Map<string, { timestamp: number; verdict: ClassifierVerdict }>();
-
-  const considerVerdict = (sessionID: string, timestamp: number, verdict: ClassifierVerdict): void => {
-    if (!sessionID) return;
-    const prev = latestBySession.get(sessionID);
-    if (!prev || timestamp >= prev.timestamp) {
-      latestBySession.set(sessionID, { timestamp, verdict });
-    }
-  };
-
-  for (const entry of snapshot.evaluations) {
-    if (entry.sessionID) {
-      considerVerdict(entry.sessionID, entry.timestamp, entry.verdict);
-    }
-  }
-
-  for (const rt of snapshot.runtimes) {
-    if (rt.lastVerdict?.sessionID) {
-      considerVerdict(
-        rt.lastVerdict.sessionID,
-        rt.lastVerdict.timestamp,
-        rt.lastVerdict.verdict,
-      );
-    }
-  }
-
+  const newestDbBySession = pickNewestDbEvalBySession(snapshot.evaluations);
   const candidateSessionIds = new Set<string>([
     ...previouslyMarkedSessionIds,
     ...awaitingSessions,
-    ...latestBySession.keys(),
+    ...newestDbBySession.keys(),
   ]);
+  for (const rt of snapshot.runtimes) {
+    const sid = rt.lastVerdict?.sessionID?.trim();
+    if (sid) candidateSessionIds.add(sid);
+  }
+  if (trackerState) {
+    for (const sid of trackerState.sessions.keys()) {
+      if (sid) candidateSessionIds.add(sid);
+    }
+  }
 
   for (const sessionID of candidateSessionIds) {
     if (!sessionID || sessionID === "default-session") continue;
@@ -1375,9 +2218,31 @@ export const computeSessionMarks = (
       continue;
     }
 
-    const latest = latestBySession.get(sessionID);
-    if (latest && now - latest.timestamp <= MARK_STALE_WINDOW_MS) {
-      if (latest.verdict === "BLOCK") {
+    if (
+      hasOpenUnsurePermission(
+        sessionID,
+        snapshot.evaluations,
+        trackerState,
+        now,
+        MARK_STALE_WINDOW_MS,
+      )
+    ) {
+      result.set(sessionID, {
+        icon: "alert",
+        tone: "warning",
+        text: "Flagged UNSURE by AutoGate",
+      });
+      continue;
+    }
+
+    const effective = resolveEffectiveSessionVerdict(
+      sessionID,
+      newestDbBySession.get(sessionID),
+      snapshot.runtimes,
+      trackerState,
+    );
+    if (effective && isEvaluationActive(effective, trackerState, now, MARK_STALE_WINDOW_MS)) {
+      if (effective.verdict === "BLOCK") {
         result.set(sessionID, {
           icon: "close-circle",
           tone: "error",
@@ -1385,7 +2250,7 @@ export const computeSessionMarks = (
         });
         continue;
       }
-      if (latest.verdict === "UNSURE") {
+      if (effective.verdict === "UNSURE") {
         result.set(sessionID, {
           icon: "alert",
           tone: "warning",

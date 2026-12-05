@@ -20,6 +20,7 @@ import type {
   AutoGateSessionSummary,
   AutoGateStateSnapshot,
   ClassifierVerdict,
+  EvalSessionCleanupMode,
   NormalizedCascadeTrace,
   NormalizedEvalEntry,
   ReviewFallbackMode,
@@ -27,7 +28,7 @@ import type {
 } from "../shared/types.ts";
 
 const STATUS_MIN_HEIGHT = 24;
-const STATUS_MAX_HEIGHT = 320;
+const STATUS_MAX_HEIGHT = 480;
 const POPOVER_MIN_HEIGHT = 64;
 const POPOVER_MAX_HEIGHT = 460;
 const POPOVER_WIDTH = 380;
@@ -106,9 +107,13 @@ const riskTone = (risk?: string): Tone => {
 };
 
 const sessionDotTone = (session: AutoGateSessionSummary): "info" | "error" | "warning" | "success" => {
+  if (session.awaitingReviewCount > 0) return "warning";
   if (session.inFlightCount > 0) return "info";
-  if (session.latestVerdict === "BLOCK") return "error";
-  if (session.latestVerdict === "UNSURE") return "warning";
+  if ((session.openUnsureCount ?? 0) > 0) return "warning";
+  if (session.latestVerdictActive !== false) {
+    if (session.latestVerdict === "BLOCK") return "error";
+    if (session.latestVerdict === "UNSURE") return "warning";
+  }
   return "success";
 };
 
@@ -117,11 +122,14 @@ const sessionStatusBadge = (
 ): { label: string; tone: Tone } => {
   if (data.awaitingReviewCount > 0) return { label: "Awaiting Review", tone: "warning" };
   if (data.inFlightCount > 0) return { label: "Evaluating", tone: "info" };
-  if (data.latestVerdict === "BLOCK" || (data.latestVerdict === null && data.blockCount > 0)) {
-    return { label: "Blocked", tone: "error" };
-  }
-  if (data.latestVerdict === "UNSURE" || (data.latestVerdict === null && data.unsureCount > 0)) {
-    return { label: "Needs Review", tone: "warning" };
+  if ((data.openUnsureCount ?? 0) > 0) return { label: "Needs Review", tone: "warning" };
+  if (data.latestVerdictActive !== false) {
+    if (data.latestVerdict === "BLOCK" || (data.latestVerdict === null && data.blockCount > 0)) {
+      return { label: "Blocked", tone: "error" };
+    }
+    if (data.latestVerdict === "UNSURE" || (data.latestVerdict === null && data.unsureCount > 0)) {
+      return { label: "Needs Review", tone: "warning" };
+    }
   }
   return { label: "Clean", tone: "success" };
 };
@@ -131,8 +139,10 @@ const compactEvalEntry = (
   limits: { cmd: number; preview: number; reason: number; prompt: number },
 ): NormalizedEvalEntry => ({
   id: entry.id.slice(0, 80),
+  ...(entry.actionId ? { actionId: entry.actionId.slice(0, 80) } : {}),
   timestamp: entry.timestamp,
   sessionID: entry.sessionID.slice(0, 80),
+  ...(entry.s2SessionID ? { s2SessionID: entry.s2SessionID.slice(0, 80) } : {}),
   toolName: entry.toolName.slice(0, 64),
   commandString: clampStr(entry.commandString, limits.cmd) ?? "",
   commandPreview: clampStr(entry.commandPreview, limits.preview) ?? "",
@@ -150,6 +160,20 @@ const compactEvalEntry = (
   durationMs: entry.durationMs,
   sourceFormat: entry.sourceFormat,
   ...(entry.model ? { model: entry.model.slice(0, 80) } : {}),
+  ...(typeof entry.promptTokens === "number" && Number.isFinite(entry.promptTokens)
+    ? { promptTokens: entry.promptTokens }
+    : {}),
+  ...(typeof entry.outputTokens === "number" && Number.isFinite(entry.outputTokens)
+    ? { outputTokens: entry.outputTokens }
+    : {}),
+  ...(typeof entry.reasoningTokens === "number" && Number.isFinite(entry.reasoningTokens)
+    ? { reasoningTokens: entry.reasoningTokens }
+    : {}),
+  ...(typeof entry.cost === "number" && Number.isFinite(entry.cost) ? { cost: entry.cost } : {}),
+  ...(typeof entry.attempts === "number" && Number.isFinite(entry.attempts)
+    ? { attempts: entry.attempts }
+    : {}),
+  ...(entry.hasS2Session ? { hasS2Session: true } : {}),
   ...(entry.cascade
     ? {
         cascade: {
@@ -214,6 +238,10 @@ export const toBoundedSessionPopoverPayload = (
     avgLatencyMs: session.avgLatencyMs,
     s1FastPathPct: session.s1FastPathPct,
     latestVerdict: session.latestVerdict,
+    ...(session.latestVerdictActive !== undefined
+      ? { latestVerdictActive: session.latestVerdictActive }
+      : {}),
+    ...(session.openUnsureCount !== undefined ? { openUnsureCount: session.openUnsureCount } : {}),
     inFlightCount: session.inFlightCount,
     awaitingReviewCount: session.awaitingReviewCount,
     inFlight: session.inFlight
@@ -269,10 +297,20 @@ const parseEvalEntry = (raw: unknown): NormalizedEvalEntry | null => {
   const verdict = parseVerdict(raw.verdict);
   if (!verdict || typeof raw.id !== "string") return null;
   const cascade = parseCascade(raw.cascade);
+  const sourceFormat =
+    typeof raw.sourceFormat === "string" && raw.sourceFormat.trim()
+      ? raw.sourceFormat.trim()
+      : "opencode";
   return {
     id: raw.id,
+    ...(typeof raw.actionId === "string" && raw.actionId.trim()
+      ? { actionId: raw.actionId.trim() }
+      : {}),
     timestamp: typeof raw.timestamp === "number" ? raw.timestamp : 0,
     sessionID: typeof raw.sessionID === "string" ? raw.sessionID : "",
+    ...(typeof raw.s2SessionID === "string" && raw.s2SessionID.trim()
+      ? { s2SessionID: raw.s2SessionID.trim() }
+      : {}),
     toolName: typeof raw.toolName === "string" ? raw.toolName : "permission",
     commandString: typeof raw.commandString === "string" ? raw.commandString : "",
     commandPreview: typeof raw.commandPreview === "string" ? raw.commandPreview : "",
@@ -284,8 +322,22 @@ const parseEvalEntry = (raw: unknown): NormalizedEvalEntry | null => {
       ? { userAuthorization: raw.userAuthorization }
       : {}),
     durationMs: typeof raw.durationMs === "number" ? raw.durationMs : 0,
-    sourceFormat: raw.sourceFormat === "omp" ? "omp" : "opencode",
+    sourceFormat,
     ...(typeof raw.model === "string" ? { model: raw.model } : {}),
+    ...(typeof raw.promptTokens === "number" && Number.isFinite(raw.promptTokens)
+      ? { promptTokens: raw.promptTokens }
+      : {}),
+    ...(typeof raw.outputTokens === "number" && Number.isFinite(raw.outputTokens)
+      ? { outputTokens: raw.outputTokens }
+      : {}),
+    ...(typeof raw.reasoningTokens === "number" && Number.isFinite(raw.reasoningTokens)
+      ? { reasoningTokens: raw.reasoningTokens }
+      : {}),
+    ...(typeof raw.cost === "number" && Number.isFinite(raw.cost) ? { cost: raw.cost } : {}),
+    ...(typeof raw.attempts === "number" && Number.isFinite(raw.attempts)
+      ? { attempts: raw.attempts }
+      : {}),
+    ...(raw.hasS2Session ? { hasS2Session: true } : {}),
     ...(cascade ? { cascade } : {}),
   };
 };
@@ -329,6 +381,12 @@ export const parseSessionPopoverData = (raw: unknown): AutoGateSessionPopoverDat
     avgLatencyMs: typeof raw.avgLatencyMs === "number" ? raw.avgLatencyMs : 0,
     s1FastPathPct: typeof raw.s1FastPathPct === "number" ? raw.s1FastPathPct : 0,
     latestVerdict: parseVerdict(raw.latestVerdict),
+    ...(typeof raw.latestVerdictActive === "boolean"
+      ? { latestVerdictActive: raw.latestVerdictActive }
+      : {}),
+    ...(typeof raw.openUnsureCount === "number" && Number.isFinite(raw.openUnsureCount)
+      ? { openUnsureCount: raw.openUnsureCount }
+      : {}),
     inFlightCount: typeof raw.inFlightCount === "number" ? raw.inFlightCount : inFlight.length,
     awaitingReviewCount:
       typeof raw.awaitingReviewCount === "number"
@@ -459,6 +517,7 @@ export const bootAutoGateStatusApp = (): void => {
   const performAction = async (req: AutoGateActionRequest, toastMsg: string): Promise<void> => {
     if (actionBusy) return;
     actionBusy = true;
+    const seq = ++fetchSeq;
     renderStatusSurface();
     try {
       const params = new URLSearchParams();
@@ -469,8 +528,10 @@ export const bootAutoGateStatusApp = (): void => {
         `/api/action${qs ? `?${qs}` : ""}`,
         req,
       );
-      snapshot = res.state;
-      loadError = null;
+      if (seq === fetchSeq) {
+        snapshot = res.state;
+        loadError = null;
+      }
       await host.toast({ kind: "success", message: toastMsg }).catch(() => {});
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -699,8 +760,39 @@ export const bootAutoGateStatusApp = (): void => {
 
       const metaEl = document.createElement("div");
       metaEl.className = "ag-eval-meta";
-      metaEl.textContent = `${formatClockTime(selected.timestamp)} · ${selected.durationMs}ms · ${selected.toolName}`;
+      metaEl.textContent = `${formatClockTime(selected.timestamp)} · ${selected.durationMs}ms · ${selected.toolName} · ${selected.sourceFormat}`;
       detailWrap.appendChild(metaEl);
+
+      const telemetryParts: string[] = [];
+      if (selected.model) telemetryParts.push(selected.model);
+      if (selected.promptTokens !== undefined || selected.outputTokens !== undefined) {
+        const reasonSuffix =
+          selected.reasoningTokens !== undefined && selected.reasoningTokens > 0
+            ? `/${selected.reasoningTokens}r`
+            : "";
+        telemetryParts.push(
+          `${selected.promptTokens ?? 0}in/${selected.outputTokens ?? 0}out${reasonSuffix}`,
+        );
+      }
+      if (selected.cost !== undefined) {
+        telemetryParts.push(
+          selected.cost === 0
+            ? "$0"
+            : selected.cost < 0.01
+              ? `$${selected.cost.toFixed(5)}`
+              : `$${selected.cost.toFixed(4)}`,
+        );
+      }
+      if (selected.s2SessionID) {
+        telemetryParts.push(`S2: ${selected.s2SessionID}`);
+      }
+      if (telemetryParts.length > 0) {
+        const telemetryEl = document.createElement("div");
+        telemetryEl.className = "ag-cascade-line";
+        telemetryEl.dataset.evalTelemetry = "true";
+        telemetryEl.textContent = telemetryParts.join(" · ");
+        detailWrap.appendChild(telemetryEl);
+      }
 
       const cmdLabel = document.createElement("span");
       cmdLabel.className = "ag-field-label";
@@ -1022,6 +1114,8 @@ export const bootAutoGateStatusApp = (): void => {
       inf: s.inFlightCount,
       aw: s.awaitingReviewCount,
       lv: s.latestVerdict,
+      lva: s.latestVerdictActive ?? null,
+      ou: s.openUnsureCount ?? 0,
       lt: s.latestToolName,
       lc: s.latestCommandPreview,
     }));
@@ -1032,6 +1126,7 @@ export const bootAutoGateStatusApp = (): void => {
       exp: supportsPopovers ? null : expandedInlineSessionId,
       auto: config.autoMode,
       fb: config.reviewFallbackMode,
+      cl: config.evalSessionCleanup,
       s1: {
         en: systemOneHealth.enabled,
         m: systemOneHealth.mode,
@@ -1140,6 +1235,24 @@ export const bootAutoGateStatusApp = (): void => {
       );
     });
     controls.appendChild(fallbackBtn);
+
+    const cleanupBtn = document.createElement("button");
+    cleanupBtn.type = "button";
+    cleanupBtn.className = "ag-pill";
+    cleanupBtn.dataset.control = "cleanup";
+    cleanupBtn.disabled = actionBusy;
+    cleanupBtn.title = `S2 session cleanup: ${config.evalSessionCleanup} (click to toggle)`;
+    cleanupBtn.textContent =
+      config.evalSessionCleanup === "archive" ? "S2: archive" : "S2: delete";
+    cleanupBtn.addEventListener("click", () => {
+      const next: EvalSessionCleanupMode =
+        config.evalSessionCleanup === "export-and-delete" ? "archive" : "export-and-delete";
+      void performAction(
+        { action: "setEvalSessionCleanup", mode: next },
+        `S2 cleanup set to ${next === "archive" ? "Archive" : "Export & Delete"}`,
+      );
+    });
+    controls.appendChild(cleanupBtn);
 
     const s1Pill = document.createElement("span");
     s1Pill.className = "ag-pill";
@@ -1270,6 +1383,7 @@ export const bootAutoGateStatusApp = (): void => {
 
       host.onDirectory((dir) => {
         currentDirectory = dir;
+        ++fetchSeq;
         void fetchState();
       });
 

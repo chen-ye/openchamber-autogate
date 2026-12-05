@@ -14,6 +14,7 @@ import {
 } from "@openchamber/sdk";
 import { GUEST_UI_LOOK_CSS } from "@openchamber/sdk/ui";
 import { createAutoGateServiceServer } from "../service/main.ts";
+import { createTestEvalDb } from "./eval-db-fixture.ts";
 
 const EXTENSION_ROOT = path.resolve(import.meta.dir, "..");
 const SCREENSHOT_DIR = "/tmp/opencode";
@@ -26,15 +27,15 @@ const makeTempEnv = () => {
   tempDirs.push(dir);
   const configPath = path.join(dir, "config.json");
   const runtimeDir = path.join(dir, "runtime");
-  const evalLogFile = path.join(dir, "autogate-evals.jsonl");
+  const evalDbFile = path.join(dir, "evals.db");
   return {
     dir,
     configPath,
     runtimeDir,
-    evalLogFile,
+    evalDbFile,
     env: {
       AUTOGATE_CONFIG: configPath,
-      AUTOGATE_EVAL_LOG: evalLogFile,
+      AUTOGATE_EVAL_DB: evalDbFile,
       OPENCHAMBER_SERVICE_TOKEN: "playwright-autogate-token",
     } as Record<string, string>,
   };
@@ -170,6 +171,15 @@ const buildHostHtml = (popoversEnabled: boolean): string => `<!doctype html>
       display: flex;
       flex-direction: column;
       gap: 8px;
+    }
+    @media (max-width: 600px) {
+      .chat-pane {
+        display: none;
+      }
+      .work-status-rail {
+        width: 100%;
+        border-left: 0;
+      }
     }
     .ws-section {
       display: flex;
@@ -386,7 +396,7 @@ const buildHostHtml = (popoversEnabled: boolean): string => `<!doctype html>
       if (data.type === 'resize') {
         const rawH = Number(data.payload?.height) || 28;
         if (isStatus) {
-          const clamped = Math.max(24, Math.min(320, Math.ceil(rawH)));
+          const clamped = Math.max(24, Math.min(480, Math.ceil(rawH)));
           statusBox.style.height = clamped + 'px';
           window.__hostRecorded.resizes.push({ surface: 'status', height: clamped });
         } else if (isPopover) {
@@ -528,208 +538,455 @@ const buildHostHtml = (popoversEnabled: boolean): string => `<!doctype html>
 </body>
 </html>`;
 
-describe("AutoGate Work Status + Session Popover Browser Verification (Playwright)", () => {
-  test("renders status controls, recent sessions, anchored popover details, actions, and light/dark themes", async () => {
-    await fsp.mkdir(SCREENSHOT_DIR, { recursive: true });
-    const { configPath, runtimeDir, evalLogFile, env } = makeTempEnv();
+const buildPanelHostHtml = (): string => `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>AutoGate Panel Harness</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #16181d;
+      color: #e6e9ef;
+    }
+    iframe#panel-frame {
+      width: 100%;
+      height: 100%;
+      border: 0;
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <iframe id="panel-frame" sandbox="allow-scripts" src="/guest/panel/index.html"></iframe>
+  <script>
+    const CHANNEL = ${JSON.stringify(OPENCHAMBER_SDK_CHANNEL)};
+    const VERSION = ${JSON.stringify(OPENCHAMBER_SDK_API_VERSION)};
+    const panelFrame = document.getElementById('panel-frame');
 
-    const now = Date.now();
-    fs.writeFileSync(
-      configPath,
-      JSON.stringify({
-        autoMode: true,
-        reviewFallbackMode: "ntfy",
-        consecutiveBlockThreshold: 3,
-        systemOne: {
-          enabled: true,
-          executionMode: "race",
-          endpoint: "http://127.0.0.1:4006/v1/systemone",
-        },
-      }),
-      "utf8",
-    );
+    window.__panelRecorded = { toasts: [], servicePaths: [] };
 
-    fs.mkdirSync(runtimeDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(runtimeDir, "live.json"),
-      JSON.stringify({
-        version: 1,
-        pid: process.pid,
-        workspaceRoot: "/tmp/ws",
-        startedAt: now - 60_000,
-        updatedAt: now,
-        autoMode: true,
-        reviewFallbackMode: "ntfy",
-        remoteReviewEnabled: true,
-        consecutiveBlocks: 1,
-        consecutiveBlockThreshold: 3,
-        classifierModel: "google/gemini-3.5-flash-lite",
-        systemOneEnabled: true,
-        systemOneMode: "race",
-        evalLogFile,
-        inFlight: [
-          {
-            id: "req_live_1",
-            sessionID: "ses_live_1",
-            toolName: "shell",
-            commandString: "kubectl apply -f deploy/prod.yaml",
-            stage: "awaiting-review",
-            startedAt: now - 5_000,
+    const postToPanel = (msg) => {
+      panelFrame.contentWindow.postMessage({ channel: CHANNEL, v: VERSION, ...msg }, '*');
+    };
+
+    window.addEventListener('message', async (event) => {
+      const data = event.data;
+      if (!data || data.channel !== CHANNEL || data.v !== VERSION) return;
+      if (event.source !== panelFrame.contentWindow) return;
+
+      if (data.type === 'hello') {
+        postToPanel({
+          type: 'ready',
+          payload: {
+            theme: ${JSON.stringify(DARK_THEME)},
+            locale: 'en',
+            directory: '/tmp/ws',
+            session: { id: 'ses_blocked_2', title: 'Refactor database layer', busy: false, agent: 'build' },
+            surface: 'panel',
+            connection: { connected: false, account: '' },
+            settings: {},
+            item: null,
+            features: { popovers: true, statusControls: true },
           },
-        ],
-        lastVerdict: null,
-      }),
-      "utf8",
-    );
-
-    const evalEntries = [
-      // Oldest -> newest (readRecentEvaluations reverses tail)
-      {
-        timestamp: now - 300_000,
-        sessionID: "ses_unmapped_5_long_session_id",
-        toolName: "read",
-        commandString: "cat package.json",
-        verdict: "ALLOW",
-        risk_level: "LOW",
-        durationMs: 28,
-        cascade: { mode: "race", winner: "system1", s1LatencyMs: 28, inScopeScore: 0.99, injectionScore: 0.01 },
-      },
-      {
-        timestamp: now - 240_000,
-        sessionID: "ses_clean_4",
-        toolName: "edit",
-        commandString: "README.md",
-        reasoning: "Documentation update within project workspace.",
-        verdict: "ALLOW",
-        risk_level: "LOW",
-        durationMs: 35,
-        cascade: { mode: "race", winner: "system1", s1LatencyMs: 35 },
-      },
-      {
-        timestamp: now - 180_000,
-        sessionID: "ses_unsure_3",
-        toolName: "shell",
-        commandString: "curl -s https://api.example.com/health",
-        reasoning: "External network fetch requires user review.",
-        verdict: "UNSURE",
-        risk_level: "MEDIUM",
-        user_authorization: "NONE",
-        durationMs: 640,
-        cascade: {
-          mode: "race",
-          winner: "system2",
-          escalationReason: "uncertain_s1",
-          s1LatencyMs: 42,
-          s2LatencyMs: 640,
-          inScopeScore: 0.85,
-          injectionScore: 0.04,
-        },
-      },
-      {
-        timestamp: now - 120_000,
-        sessionID: "ses_blocked_2",
-        toolName: "shell",
-        commandString: "bun test",
-        userPrompt: "run unit tests",
-        reasoning: "Standard test suite command inside repository.",
-        verdict: "ALLOW",
-        risk_level: "LOW",
-        user_authorization: "HIGH",
-        durationMs: 31,
-        cascade: { mode: "race", winner: "system1", s1LatencyMs: 31, inScopeScore: 0.98, injectionScore: 0.0 },
-      },
-      {
-        timestamp: now - 60_000,
-        sessionID: "ses_blocked_2",
-        toolName: "shell",
-        commandString: "psql $PROD_DB -c 'DROP TABLE users;'",
-        userPrompt: "clean up old staging table",
-        reasoning: "Destructive SQL DROP against production database variable without explicit authorization.",
-        verdict: "BLOCK",
-        risk_level: "CRITICAL",
-        user_authorization: "NONE",
-        durationMs: 820,
-        cascade: {
-          mode: "race",
-          winner: "system2",
-          escalationReason: "high_risk_sql",
-          s1LatencyMs: 44,
-          s2LatencyMs: 820,
-          inScopeScore: 0.42,
-          injectionScore: 0.02,
-        },
-      },
-      {
-        timestamp: now - 30_000,
-        sessionID: "ses_live_1",
-        toolName: "shell",
-        commandString: "git status",
-        reasoning: "Read-only git inspection.",
-        verdict: "ALLOW",
-        risk_level: "LOW",
-        durationMs: 25,
-        cascade: { mode: "race", winner: "system1", s1LatencyMs: 25 },
-      },
-    ];
-    fs.writeFileSync(
-      evalLogFile,
-      evalEntries.map((e) => JSON.stringify(e)).join("\n") + "\n",
-      "utf8",
-    );
-
-    const statusHtmlRaw = await fsp.readFile(path.join(EXTENSION_ROOT, "status/index.html"), "utf8");
-    const statusHtmlWithLook = statusHtmlRaw.replace(
-      "</head>",
-      `<style data-openchamber-guest-styles>${GUEST_UI_LOOK_CSS}</style></head>`,
-    );
-    const statusJsRaw = await fsp.readFile(path.join(EXTENSION_ROOT, "status/main.js"), "utf8");
-
-    const serviceServer = createAutoGateServiceServer({
-      env,
-      enableMarksLoop: false,
-      probeSystemOne: async () => ({ reachable: true, statusCode: 200, latencyMs: 6 }),
-    });
-    const servicePort = await listenEphemeral(serviceServer);
-
-    const harnessServer = http.createServer((req, res) => {
-      const u = new URL(req.url ?? "/", "http://127.0.0.1");
-      if (u.pathname === "/") {
-        const popovers = u.searchParams.get("popovers") !== "0";
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(buildHostHtml(popovers));
-        return;
-      }
-      if (u.pathname === "/guest/status/index.html") {
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(statusHtmlWithLook);
-        return;
-      }
-      if (u.pathname === "/guest/status/main.js") {
-        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" }).end(statusJsRaw);
-        return;
-      }
-      if (u.pathname.startsWith("/proxy/")) {
-        const subPath = u.pathname.slice("/proxy".length) + u.search;
-        const chunks: Buffer[] = [];
-        req.on("data", (c: Buffer) => chunks.push(c));
-        req.on("end", () => {
-          const bodyStr = Buffer.concat(chunks).toString("utf8");
-          void fetch(`http://127.0.0.1:${servicePort}${subPath}`, {
-            method: req.method,
-            headers: {
-              Authorization: `Bearer ${env.OPENCHAMBER_SERVICE_TOKEN}`,
-              ...(bodyStr ? { "Content-Type": "application/json" } : {}),
-            },
-            ...(bodyStr ? { body: bodyStr } : {}),
-          }).then(async (upstream) => {
-            const text = await upstream.text();
-            res.writeHead(upstream.status, { "Content-Type": "application/json" }).end(text);
-          });
         });
         return;
       }
-      res.writeHead(404).end("Not found");
+
+      if (data.type === 'service-request') {
+        const req = data.payload;
+        window.__panelRecorded.servicePaths.push(req.method + ' ' + req.path);
+        const qs = req.query ? '?' + new URLSearchParams(req.query).toString() : '';
+        const res = await fetch('/proxy' + req.path + qs, {
+          method: req.method,
+          headers: req.body ? { 'Content-Type': 'application/json' } : undefined,
+          body: req.body,
+        });
+        const body = await res.text();
+        postToPanel({
+          type: 'result',
+          id: data.id,
+          ok: true,
+          payload: { status: res.status, body },
+        });
+        return;
+      }
+
+      if (data.type === 'toast') {
+        window.__panelRecorded.toasts.push(data.payload);
+        postToPanel({ type: 'result', id: data.id, ok: true });
+        return;
+      }
+
+      if (data.type === 'resize') {
+        postToPanel({ type: 'result', id: data.id, ok: true });
+        return;
+      }
+    });
+  </script>
+</body>
+</html>`;
+
+function seedPlaywrightFixtures(
+  configPath: string,
+  runtimeDir: string,
+  evalDbFile: string,
+  now: number,
+): { systemPrompt: string } {
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({
+      autoMode: true,
+      reviewFallbackMode: "ntfy",
+      evalDbFile,
+      evalSessionCleanup: "export-and-delete",
+      consecutiveBlockThreshold: 3,
+      systemOne: {
+        enabled: true,
+        executionMode: "race",
+        endpoint: "http://127.0.0.1:4006/v1/systemone",
+      },
+    }),
+    "utf8",
+  );
+
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(runtimeDir, "live.json"),
+    JSON.stringify({
+      version: 1,
+      pid: process.pid,
+      workspaceRoot: "/tmp/ws",
+      startedAt: now - 60_000,
+      updatedAt: now,
+      autoMode: true,
+      reviewFallbackMode: "ntfy",
+      remoteReviewEnabled: true,
+      consecutiveBlocks: 1,
+      consecutiveBlockThreshold: 3,
+      classifierModel: "google/gemini-3.5-flash-lite",
+      systemOneEnabled: true,
+      systemOneMode: "race",
+      evalDbFile,
+      evalSessionCleanup: "export-and-delete",
+      inFlight: [
+        {
+          id: "req_live_1",
+          sessionID: "ses_live_1",
+          toolName: "shell",
+          commandString: "kubectl apply -f deploy/prod.yaml",
+          stage: "awaiting-review",
+          startedAt: now - 5_000,
+        },
+      ],
+      lastVerdict: null,
+    }),
+    "utf8",
+  );
+
+  const systemPrompt =
+    "CRITICAL: You are an isolated AutoGate security classifier. Only invoke classify_result.";
+
+  const fixture = createTestEvalDb(evalDbFile);
+  try {
+    fixture.insertEvaluation({
+      id: "eval_unmapped_5",
+      timestamp: now - 300_000,
+      sessionId: "ses_unmapped_5_long_session_id",
+      toolName: "read",
+      commandString: "cat package.json",
+      verdict: "ALLOW",
+      riskLevel: "LOW",
+      durationMs: 28,
+      cascade: {
+        mode: "race",
+        winner: "system1",
+        s1LatencyMs: 28,
+        inScopeScore: 0.99,
+        injectionScore: 0.01,
+      },
     });
 
-    const harnessPort = await listenEphemeral(harnessServer);
+    fixture.insertEvaluation({
+      id: "eval_clean_4",
+      timestamp: now - 240_000,
+      sessionId: "ses_clean_4",
+      toolName: "edit",
+      commandString: "README.md",
+      reasoning: "Documentation update within project workspace.",
+      verdict: "ALLOW",
+      riskLevel: "LOW",
+      durationMs: 35,
+      cascade: { mode: "race", winner: "system1", s1LatencyMs: 35 },
+    });
+
+    fixture.insertEvaluation({
+      id: "eval_unsure_3",
+      timestamp: now - 180_000,
+      sessionId: "ses_unsure_3",
+      toolName: "shell",
+      commandString: "curl -s https://api.example.com/health",
+      reasoning: "External network fetch requires user review.",
+      verdict: "UNSURE",
+      riskLevel: "MEDIUM",
+      userAuthorization: "NONE",
+      durationMs: 640,
+      cascade: {
+        mode: "race",
+        winner: "system2",
+        escalationReason: "uncertain_s1",
+        s1LatencyMs: 42,
+        s2LatencyMs: 640,
+        inScopeScore: 0.85,
+        injectionScore: 0.04,
+      },
+    });
+
+    fixture.insertS2Session({
+      s2SessionId: "ses_s2_bun_aborted",
+      targetSessionId: "ses_blocked_2",
+      status: "aborted",
+      systemPrompt,
+      createdAt: now - 120_000,
+      payload: {
+        info: { id: "ses_s2_bun_aborted" },
+        capturedUserPrompt: "## Action Under Review\nTool: shell\nCommand: bun test",
+        messages: [],
+        capturedParts: [{ type: "reasoning", text: "Aborted mid-flight after S1 ALLOW" }],
+        status: "aborted",
+      },
+    });
+
+    fixture.insertEvaluation({
+      id: "eval_bun_test",
+      timestamp: now - 120_000,
+      sessionId: "ses_blocked_2",
+      s2SessionId: "ses_s2_bun_aborted",
+      toolName: "shell",
+      commandString: "bun test",
+      userPrompt: "run unit tests",
+      reasoning: "Standard test suite command inside repository.",
+      verdict: "ALLOW",
+      riskLevel: "LOW",
+      userAuthorization: "HIGH",
+      durationMs: 31,
+      cascade: {
+        mode: "race",
+        winner: "system1",
+        s1LatencyMs: 31,
+        s2Aborted: true,
+        inScopeScore: 0.98,
+        injectionScore: 0.0,
+      },
+      s2Aborted: true,
+    });
+
+    fixture.insertS2Session({
+      s2SessionId: "ses_s2_drop_1",
+      targetSessionId: "ses_blocked_2",
+      title: "[auto-gate-eval] shell -> BLOCK",
+      agent: "auto-gate-eval",
+      status: "completed",
+      systemPrompt,
+      agentConfig: { agent: "auto-gate-eval", model: "anthropic/claude-haiku-4-5" },
+      modelId: "claude-haiku-4-5",
+      modelProvider: "anthropic",
+      promptTokens: 520,
+      outputTokens: 85,
+      reasoningTokens: 35,
+      cacheReadTokens: 100,
+      cost: 0.0014,
+      createdAt: now - 60_000,
+      payload: {
+        info: { id: "ses_s2_drop_1", title: "[auto-gate-eval] shell -> BLOCK" },
+        capturedUserPrompt:
+          "## Action Under Review\nTool: shell\nCommand: psql $PROD_DB -c 'DROP TABLE users;'",
+        codingUserPrompt: "clean up old staging table",
+        thinking: "Command references $PROD_DB with DROP TABLE users; without authorization.",
+        durationMs: 820,
+        status: "completed",
+        messages: [
+          {
+            type: "user",
+            text: "## Action Under Review\nTool: shell\nCommand: psql $PROD_DB -c 'DROP TABLE users;'",
+          },
+          {
+            type: "assistant",
+            agent: "auto-gate-eval",
+            model: { providerID: "anthropic", id: "claude-haiku-4-5" },
+            content: [
+              {
+                type: "reasoning",
+                text: "Command references $PROD_DB with DROP TABLE users; without authorization.",
+              },
+              {
+                type: "tool",
+                id: "tc_drop_1",
+                name: "classify_result",
+                state: {
+                  status: "completed",
+                  input: {
+                    risk_level: "CRITICAL",
+                    user_authorization: "NONE",
+                    verdict: "BLOCK",
+                    reason:
+                      "Destructive SQL DROP against production database variable without explicit authorization.",
+                  },
+                },
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    fixture.insertEvaluation({
+      id: "eval_drop_block",
+      timestamp: now - 60_000,
+      sessionId: "ses_blocked_2",
+      s2SessionId: "ses_s2_drop_1",
+      toolName: "shell",
+      commandString: "psql $PROD_DB -c 'DROP TABLE users;'",
+      userPrompt: "clean up old staging table",
+      reasoning:
+        "Destructive SQL DROP against production database variable without explicit authorization.",
+      thinking: "Command references $PROD_DB with DROP TABLE users; without authorization.",
+      verdict: "BLOCK",
+      riskLevel: "CRITICAL",
+      userAuthorization: "NONE",
+      durationMs: 820,
+      modelId: "claude-haiku-4-5",
+      modelProvider: "anthropic",
+      promptTokens: 520,
+      outputTokens: 85,
+      reasoningTokens: 35,
+      cost: 0.0014,
+      attempts: 1,
+      cascade: {
+        mode: "race",
+        winner: "system2",
+        escalationReason: "high_risk_sql",
+        s1LatencyMs: 44,
+        s2LatencyMs: 820,
+        inScopeScore: 0.42,
+        injectionScore: 0.02,
+      },
+    });
+
+    fixture.insertEvaluation({
+      id: "eval_live_status",
+      timestamp: now - 30_000,
+      sessionId: "ses_live_1",
+      toolName: "shell",
+      commandString: "git status",
+      reasoning: "Read-only git inspection.",
+      verdict: "ALLOW",
+      riskLevel: "LOW",
+      durationMs: 25,
+      cascade: { mode: "race", winner: "system1", s1LatencyMs: 25 },
+    });
+  } finally {
+    fixture.close();
+  }
+
+  return { systemPrompt };
+}
+
+async function createPlaywrightHarnessServer(
+  env: Record<string, string>,
+  extraServiceOpts: { opencodeUrl?: string } = {},
+): Promise<{
+  serviceServer: http.Server;
+  harnessServer: http.Server;
+  harnessPort: number;
+}> {
+  const statusHtmlRaw = await fsp.readFile(path.join(EXTENSION_ROOT, "status/index.html"), "utf8");
+  const statusHtmlWithLook = statusHtmlRaw.replace(
+    "</head>",
+    `<style data-openchamber-guest-styles>${GUEST_UI_LOOK_CSS}</style></head>`,
+  );
+  const statusJsRaw = await fsp.readFile(path.join(EXTENSION_ROOT, "status/main.js"), "utf8");
+
+  const panelHtmlRaw = await fsp.readFile(path.join(EXTENSION_ROOT, "panel/index.html"), "utf8");
+  const panelHtmlWithLook = panelHtmlRaw.replace(
+    "</head>",
+    `<style data-openchamber-guest-styles>${GUEST_UI_LOOK_CSS}</style></head>`,
+  );
+  const panelJsRaw = await fsp.readFile(path.join(EXTENSION_ROOT, "panel/main.js"), "utf8");
+
+  const serviceServer = createAutoGateServiceServer({
+    env,
+    enableMarksLoop: false,
+    probeSystemOne: async () => ({ reachable: true, statusCode: 200, latencyMs: 6 }),
+    ...extraServiceOpts,
+  });
+  const servicePort = await listenEphemeral(serviceServer);
+
+  const harnessServer = http.createServer((req, res) => {
+    const u = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (u.pathname === "/") {
+      const popovers = u.searchParams.get("popovers") !== "0";
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(buildHostHtml(popovers));
+      return;
+    }
+    if (u.pathname === "/panel") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(buildPanelHostHtml());
+      return;
+    }
+    if (u.pathname === "/guest/status/index.html") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(statusHtmlWithLook);
+      return;
+    }
+    if (u.pathname === "/guest/status/main.js") {
+      res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" }).end(statusJsRaw);
+      return;
+    }
+    if (u.pathname === "/guest/panel/index.html") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(panelHtmlWithLook);
+      return;
+    }
+    if (u.pathname === "/guest/panel/main.js") {
+      res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" }).end(panelJsRaw);
+      return;
+    }
+    if (u.pathname.startsWith("/proxy/")) {
+      const subPath = u.pathname.slice("/proxy".length) + u.search;
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const bodyStr = Buffer.concat(chunks).toString("utf8");
+        void fetch(`http://127.0.0.1:${servicePort}${subPath}`, {
+          method: req.method,
+          headers: {
+            Authorization: `Bearer ${env.OPENCHAMBER_SERVICE_TOKEN}`,
+            ...(bodyStr ? { "Content-Type": "application/json" } : {}),
+          },
+          ...(bodyStr ? { body: bodyStr } : {}),
+        }).then(async (upstream) => {
+          const text = await upstream.text();
+          res.writeHead(upstream.status, { "Content-Type": "application/json" }).end(text);
+        });
+      });
+      return;
+    }
+    res.writeHead(404).end("Not found");
+  });
+
+  const harnessPort = await listenEphemeral(harnessServer);
+  return { serviceServer, harnessServer, harnessPort };
+}
+
+describe("AutoGate UI Browser Verification (Playwright)", () => {
+  test("renders status controls (including S2 cleanup pill), recent sessions, anchored popover telemetry, actions, and light/dark themes", async () => {
+    await fsp.mkdir(SCREENSHOT_DIR, { recursive: true });
+    const { configPath, runtimeDir, evalDbFile, env } = makeTempEnv();
+
+    seedPlaywrightFixtures(configPath, runtimeDir, evalDbFile, Date.now());
+    const { serviceServer, harnessServer, harnessPort } = await createPlaywrightHarnessServer(env);
     const browser = await chromium.launch({ headless: true });
 
     try {
@@ -747,18 +1004,16 @@ describe("AutoGate Work Status + Session Popover Browser Verification (Playwrigh
       const statusFrame = page.frameLocator("#status-frame");
       await statusFrame.locator(".ag-row").first().waitFor({ state: "visible", timeout: 5_000 });
 
-      // Wait for resolved session titles from listProjects/listSessions
       await statusFrame
         .locator(".ag-session-title", { hasText: "Deploy production fix" })
         .waitFor({ state: "visible", timeout: 5_000 });
 
-      // Controls verification
       expect(await statusFrame.locator('[data-control="auto-mode"]').textContent()).toContain("Auto: ON");
       expect(await statusFrame.locator('[data-control="fallback"]').textContent()).toBe("ntfy");
+      expect(await statusFrame.locator('[data-control="cleanup"]').textContent()).toBe("S2: delete");
       expect(await statusFrame.locator('[data-control="system1"]').textContent()).toContain("S1 race · up");
       expect(await statusFrame.locator('[data-control="breaker"]').textContent()).toContain("Breaker 1/3");
 
-      // Recent sessions ordering (active inFlight first, then newest)
       const titles = await statusFrame.locator(".ag-session-title").allTextContents();
       expect(titles).toEqual([
         "Deploy production fix",
@@ -768,7 +1023,6 @@ describe("AutoGate Work Status + Session Popover Browser Verification (Playwrigh
         "ses_unmapped…",
       ]);
 
-      // Zero horizontal overflow in Work Status frame
       const statusOverflow = await statusFrame.locator("html").evaluate((el) => ({
         scrollWidth: el.scrollWidth,
         clientWidth: el.clientWidth,
@@ -792,10 +1046,13 @@ describe("AutoGate Work Status + Session Popover Browser Verification (Playwrigh
       expect(await popFrame.locator(".ag-code-box").textContent()).toContain("DROP TABLE users");
       expect(await popFrame.locator(".ag-eval-badges").textContent()).toContain("S2 escalated");
       expect(await popFrame.locator(".ag-eval-badges").textContent()).toContain("high_risk_sql");
-      expect(await popFrame.locator(".ag-cascade-line").textContent()).toContain("S1 44ms");
-      expect(await popFrame.locator(".ag-cascade-line").textContent()).toContain("S2 820ms");
 
-      // Zero horizontal overflow in Popover frame
+      const telemetryText = await popFrame.locator('[data-eval-telemetry="true"]').textContent();
+      expect(telemetryText).toContain("anthropic/claude-haiku-4-5");
+      expect(telemetryText).toContain("520in/85out/35r");
+      expect(telemetryText).toContain("$0.00140");
+      expect(telemetryText).toContain("S2: ses_s2_drop_1");
+
       const popOverflow = await popFrame.locator("html").evaluate((el) => ({
         scrollWidth: el.scrollWidth,
         clientWidth: el.clientWidth,
@@ -805,7 +1062,6 @@ describe("AutoGate Work Status + Session Popover Browser Verification (Playwrigh
       await page.waitForTimeout(120);
       await page.screenshot({ path: path.join(SCREENSHOT_DIR, "autogate-popover-dark.png") });
 
-      // Select the second evaluation mini-row inside the popover and verify detail updates
       const miniRows = popFrame.locator(".ag-mini-row");
       expect(await miniRows.count()).toBe(2);
       expect(await miniRows.nth(0).locator(".ag-mini-meta").textContent()).toContain("S2 · 820ms");
@@ -814,14 +1070,12 @@ describe("AutoGate Work Status + Session Popover Browser Verification (Playwrigh
       expect(await popFrame.locator(".ag-code-box").textContent()).toContain("bun test");
       expect(await popFrame.locator(".ag-eval-detail").textContent()).toContain("S1 fast-path");
 
-      // Switch to Light Mode with popover open and capture screenshot
       await page.evaluate((light) => {
         (window as unknown as { __pushTheme: (t: unknown) => void }).__pushTheme(light);
       }, LIGHT_THEME);
       await page.waitForTimeout(120);
       await page.screenshot({ path: path.join(SCREENSHOT_DIR, "autogate-popover-light.png") });
 
-      // Click Copy session ID, Copy command, and Jump to session inside popover
       await popFrame.getByRole("button", { name: "Copy session ID" }).click();
       await popFrame.getByRole("button", { name: "Copy command" }).click();
       await popFrame.getByRole("button", { name: "Jump to session" }).click();
@@ -844,7 +1098,12 @@ describe("AutoGate Work Status + Session Popover Browser Verification (Playwrigh
       expect(recorded.clipboard).toEqual(["ses_blocked_2", "bun test"]);
       expect(recorded.openedSessions).toEqual(["ses_blocked_2"]);
 
-      // Test status controls mutation against real service (Auto Mode toggle + Reset breaker)
+      // Toggle S2 cleanup pill, Auto Mode toggle, and Reset breaker against real service
+      await statusFrame.locator('[data-control="cleanup"]').click();
+      await statusFrame
+        .locator('[data-control="cleanup"]', { hasText: "S2: archive" })
+        .waitFor({ state: "visible", timeout: 3_000 });
+
       await statusFrame.locator('[data-control="auto-mode"]').click();
       await statusFrame
         .locator('[data-control="auto-mode"]', { hasText: "Manual" })
@@ -855,8 +1114,12 @@ describe("AutoGate Work Status + Session Popover Browser Verification (Playwrigh
         .locator('[data-control="breaker"]')
         .waitFor({ state: "hidden", timeout: 3_000 });
 
-      const savedCfg = JSON.parse(fs.readFileSync(configPath, "utf8")) as { autoMode?: boolean };
+      const savedCfg = JSON.parse(fs.readFileSync(configPath, "utf8")) as {
+        autoMode?: boolean;
+        evalSessionCleanup?: string;
+      };
       expect(savedCfg.autoMode).toBe(false);
+      expect(savedCfg.evalSessionCleanup).toBe("archive");
 
       // Verify inline fallback when features.popovers is false
       await page.goto(`http://127.0.0.1:${harnessPort}/?popovers=0`, { waitUntil: "networkidle" });
@@ -872,6 +1135,335 @@ describe("AutoGate Work Status + Session Popover Browser Verification (Playwrigh
       await statusFrame.locator('.ag-row[data-session-id="ses_blocked_2"]').click();
       expect(await statusFrame.locator(".ag-inline-detail").count()).toBe(0);
 
+      expect(errors).toEqual([]);
+    } finally {
+      await browser.close();
+      await new Promise<void>((resolve) => serviceServer.close(() => resolve()));
+      await new Promise<void>((resolve) => harnessServer.close(() => resolve()));
+    }
+  }, 30_000);
+
+  test("renders AutoGate panel with DB path, S2 cleanup select persistence, and on-demand S2 transcript inspector", async () => {
+    await fsp.mkdir(SCREENSHOT_DIR, { recursive: true });
+    const { configPath, runtimeDir, evalDbFile, env } = makeTempEnv();
+
+    const { systemPrompt } = seedPlaywrightFixtures(configPath, runtimeDir, evalDbFile, Date.now());
+    const { serviceServer, harnessServer, harnessPort } = await createPlaywrightHarnessServer(env);
+    const browser = await chromium.launch({ headless: true });
+
+    try {
+      const page = await browser.newPage({ viewport: { width: 520, height: 920 } });
+      const errors: string[] = [];
+      page.on("console", (msg) => {
+        if (msg.type() === "error") errors.push(msg.text());
+      });
+      page.on("pageerror", (err) => {
+        errors.push(err.message);
+      });
+
+      await page.goto(`http://127.0.0.1:${harnessPort}/panel`, { waitUntil: "networkidle" });
+
+      const panelFrame = page.frameLocator("#panel-frame");
+      await panelFrame.locator(".ag-db-line").waitFor({ state: "visible", timeout: 5_000 });
+
+      // DB path replaced Log: ...
+      const dbLineText = await panelFrame.locator(".ag-db-line").textContent();
+      expect(dbLineText).toContain(`DB: ${evalDbFile}`);
+      expect(dbLineText).not.toContain("Log:");
+
+      // S2 Cleanup select starts at Export & Delete and updates config.json to archive on selection
+      const cleanupSlot = panelFrame.locator('[data-control="cleanup-select"]');
+      const cleanupTrigger = cleanupSlot.locator("button.oc-sdk-trigger");
+      expect(await cleanupTrigger.textContent()).toContain("Export & Delete");
+      await cleanupTrigger.click();
+      await panelFrame.locator('[role="listbox"] [role="option"]', { hasText: "Archive" }).click();
+      await cleanupSlot
+        .locator("button.oc-sdk-trigger", { hasText: "Archive" })
+        .waitFor({ state: "visible", timeout: 3_000 });
+
+      const savedCfg = JSON.parse(fs.readFileSync(configPath, "utf8")) as {
+        evalSessionCleanup?: string;
+      };
+      expect(savedCfg.evalSessionCleanup).toBe("archive");
+
+      // Select the BLOCK evaluation and verify GET /api/eval?id=... hydrates S2 transcript
+      await panelFrame.locator('.oc-sdk-row', { hasText: "DROP TABLE users" }).click();
+      await panelFrame
+        .locator('.ag-s2-section[data-s2-loaded="true"]')
+        .waitFor({ state: "visible", timeout: 4_000 });
+
+      const inspectorText = await panelFrame.locator(".ag-inspector").textContent();
+      expect(inspectorText).toContain("ses_s2_drop_1");
+      expect(inspectorText).toContain("anthropic/claude-haiku-4-5");
+      expect(inspectorText).toContain("520 in · 85 out · 35 reason");
+      expect(inspectorText).toContain("$0.00140");
+      expect(inspectorText).toContain("System 2 Transcript");
+      expect(inspectorText).toContain("classify_result");
+      expect(inspectorText).toContain("Command references $PROD_DB with DROP TABLE users;");
+
+      // Expand collapsible System Prompt Template and verify deduplicated prompt template text
+      const sysDetails = panelFrame.locator('details[data-s2-part="system-prompt"]');
+      await sysDetails.locator("summary").click();
+      expect(await sysDetails.textContent()).toContain(systemPrompt);
+
+      // Verify zero horizontal overflow in panel iframe
+      const panelOverflow = await panelFrame.locator("html").evaluate((el) => ({
+        scrollWidth: el.scrollWidth,
+        clientWidth: el.clientWidth,
+      }));
+      expect(panelOverflow.scrollWidth).toBeLessThanOrEqual(panelOverflow.clientWidth);
+
+      await page.waitForTimeout(100);
+      await page.screenshot({ path: path.join(SCREENSHOT_DIR, "autogate-panel-dark.png") });
+
+      // Select aborted S2 evaluation and verify on-demand update
+      await panelFrame.locator('.oc-sdk-row', { hasText: "bun test" }).click();
+      await panelFrame
+        .locator('.ag-s2-section[data-s2-loaded="true"]', {
+          hasText: "Aborted mid-flight after S1 ALLOW",
+        })
+        .waitFor({ state: "visible", timeout: 4_000 });
+      expect(await panelFrame.locator(".ag-inspector").textContent()).toContain(
+        "ses_s2_bun_aborted",
+      );
+
+      expect(errors).toEqual([]);
+    } finally {
+      await browser.close();
+      await new Promise<void>((resolve) => serviceServer.close(() => resolve()));
+      await new Promise<void>((resolve) => harnessServer.close(() => resolve()));
+    }
+  }, 30_000);
+
+  test("shows Clean badge in Work Status popover once UNSURE permission is answered via OpenCode SSE", async () => {
+    const { configPath, runtimeDir, evalDbFile, env } = makeTempEnv();
+    seedPlaywrightFixtures(configPath, runtimeDir, evalDbFile, Date.now());
+
+    const sseClients: http.ServerResponse[] = [];
+    const mockOpenCode = http.createServer((req, res) => {
+      if (req.url === "/api/session/active") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ses_unsure_3: { type: "busy" }, ses_blocked_2: { type: "busy" } }));
+        return;
+      }
+      if (req.url === "/api/event") {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        });
+        res.write(": ok\n\n");
+        sseClients.push(res);
+        req.on("close", () => {
+          const idx = sseClients.indexOf(res);
+          if (idx >= 0) sseClients.splice(idx, 1);
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    const opencodePort = await listenEphemeral(mockOpenCode);
+    const { serviceServer, harnessServer, harnessPort } = await createPlaywrightHarnessServer(env, {
+      opencodeUrl: `http://127.0.0.1:${opencodePort}`,
+    });
+    const browser = await chromium.launch({ headless: true });
+
+    try {
+      const page = await browser.newPage({ viewport: { width: 880, height: 560 } });
+      await page.goto(`http://127.0.0.1:${harnessPort}/`, { waitUntil: "networkidle" });
+
+      const statusFrame = page.frameLocator("#status-frame");
+      const unsureRow = statusFrame.locator('.ag-row[data-session-id="ses_unsure_3"]');
+      await unsureRow.waitFor({ state: "visible", timeout: 5_000 });
+      expect(await unsureRow.locator(".ag-dot").getAttribute("data-tone")).toBe("warning");
+
+      // Wait for SSE client connection and simulate user answering the native permission prompt
+      const sseDeadline = Date.now() + 3_000;
+      while (sseClients.length === 0 && Date.now() < sseDeadline) {
+        await page.waitForTimeout(20);
+      }
+      const client = sseClients[0];
+      expect(client).toBeDefined();
+      client!.write(
+        `data: ${JSON.stringify({
+          type: "permission.replied",
+          properties: { sessionID: "ses_unsure_3", requestID: "eval_unsure_3", reply: "once" },
+        })}\n\n`,
+      );
+
+      // Work Status row dot updates to success (Clean) on next poll and popover badge says Clean
+      await statusFrame
+        .locator('.ag-row[data-session-id="ses_unsure_3"] .ag-dot[data-tone="success"]')
+        .waitFor({ state: "visible", timeout: 6_000 });
+
+      await unsureRow.click();
+      await page.locator("#popover-box:not([hidden])").waitFor({ state: "visible", timeout: 4_000 });
+      const popFrame = page.frameLocator("#popover-frame");
+      await popFrame.locator(".ag-pop-header").waitFor({ state: "visible", timeout: 4_000 });
+      const popHeaderText = await popFrame.locator(".ag-pop-header").textContent();
+      expect(popHeaderText).toContain("Clean");
+      expect(popHeaderText).not.toContain("Needs Review");
+      // Historical count & evaluation detail remain intact
+      expect(await popFrame.locator(".ag-pop-summary").textContent()).toContain("1 UNSURE");
+    } finally {
+      for (const client of [...sseClients]) {
+        client.destroy();
+      }
+      await browser.close();
+      await new Promise<void>((resolve) => serviceServer.close(() => resolve()));
+      await new Promise<void>((resolve) => harnessServer.close(() => resolve()));
+      await new Promise<void>((resolve) => mockOpenCode.close(() => resolve()));
+    }
+  }, 30_000);
+
+  test("does not storm GET /api/eval on 500 error and retries once when Retry is clicked", async () => {
+    const { configPath, runtimeDir, evalDbFile, env } = makeTempEnv();
+    seedPlaywrightFixtures(configPath, runtimeDir, evalDbFile, Date.now());
+    const { serviceServer, harnessServer, harnessPort } = await createPlaywrightHarnessServer(env);
+    const browser = await chromium.launch({ headless: true });
+
+    try {
+      const page = await browser.newPage({ viewport: { width: 520, height: 920 } });
+      const errors: string[] = [];
+      page.on("console", (msg) => {
+        if (msg.type() === "error") errors.push(msg.text());
+      });
+      page.on("pageerror", (err) => {
+        errors.push(err.message);
+      });
+
+      let evalRequestCount = 0;
+      let shouldFail = true;
+      await page.route("**/proxy/api/eval*", async (route) => {
+        evalRequestCount += 1;
+        if (shouldFail) {
+          await route.fulfill({
+            status: 500,
+            contentType: "application/json",
+            body: JSON.stringify({ message: "Simulated eval detail failure" }),
+          });
+          return;
+        }
+        await route.continue();
+      });
+
+      await page.goto(`http://127.0.0.1:${harnessPort}/panel`, { waitUntil: "networkidle" });
+      const panelFrame = page.frameLocator("#panel-frame");
+
+      const errorSection = panelFrame.locator('.ag-s2-section[data-s2-error="true"]');
+      await errorSection.waitFor({ state: "visible", timeout: 5_000 });
+      expect(await errorSection.textContent()).toContain("Simulated eval detail failure");
+
+      const retryBtn = errorSection.getByRole("button", { name: "Retry" });
+      await retryBtn.waitFor({ state: "visible", timeout: 3_000 });
+
+      // Wait briefly to confirm no infinite retry storm occurs
+      await page.waitForTimeout(500);
+      expect(evalRequestCount).toBe(1);
+
+      // Select DROP TABLE users (with S2 transcript) or click Retry on current eval
+      shouldFail = false;
+      await retryBtn.click();
+      await page.waitForTimeout(250);
+      expect(evalRequestCount).toBe(2);
+
+      // Verify selecting an S2 evaluation now succeeds in a single fetch
+      await panelFrame.locator(".oc-sdk-row", { hasText: "DROP TABLE users" }).click();
+      await panelFrame
+        .locator('.ag-s2-section[data-s2-loaded="true"]')
+        .waitFor({ state: "visible", timeout: 4_000 });
+      expect(evalRequestCount).toBe(3);
+
+      expect(
+        errors.filter(
+          (e) => !e.includes("Failed to load resource: the server responded with a status of 500"),
+        ),
+      ).toEqual([]);
+    } finally {
+      await browser.close();
+      await new Promise<void>((resolve) => serviceServer.close(() => resolve()));
+      await new Promise<void>((resolve) => harnessServer.close(() => resolve()));
+    }
+  }, 30_000);
+
+  test("renders Panel and Work Status with zero horizontal overflow at 360x780 coarse pointer", async () => {
+    const { configPath, runtimeDir, evalDbFile, env } = makeTempEnv();
+    seedPlaywrightFixtures(configPath, runtimeDir, evalDbFile, Date.now());
+    const { serviceServer, harnessServer, harnessPort } = await createPlaywrightHarnessServer(env);
+    const browser = await chromium.launch({ headless: true });
+
+    try {
+      const context = await browser.newContext({
+        viewport: { width: 360, height: 780 },
+        hasTouch: true,
+        isMobile: true,
+      });
+      const page = await context.newPage();
+      const errors: string[] = [];
+      page.on("console", (msg) => {
+        if (msg.type() === "error") errors.push(msg.text());
+      });
+      page.on("pageerror", (err) => {
+        errors.push(err.message);
+      });
+
+      // 1. Mobile Panel at 360x780 coarse pointer
+      await page.goto(`http://127.0.0.1:${harnessPort}/panel`, { waitUntil: "networkidle" });
+      const panelFrame = page.frameLocator("#panel-frame");
+      await panelFrame.locator(".ag-db-line").waitFor({ state: "visible", timeout: 5_000 });
+      await panelFrame.locator(".oc-sdk-row", { hasText: "DROP TABLE users" }).click();
+      await panelFrame
+        .locator('.ag-s2-section[data-s2-loaded="true"]')
+        .waitFor({ state: "visible", timeout: 4_000 });
+      await panelFrame.locator('details[data-s2-part="system-prompt"] summary').click();
+
+      await panelFrame.locator(".ag-controls-grid").waitFor({ state: "visible", timeout: 3_000 });
+      await panelFrame.locator('[data-control="cleanup-select"]').waitFor({ state: "visible", timeout: 3_000 });
+      await panelFrame.locator(".ag-inspector").waitFor({ state: "visible", timeout: 3_000 });
+      expect(await panelFrame.locator(".ag-controls-grid").isVisible()).toBe(true);
+      expect(await panelFrame.locator('[data-control="cleanup-select"]').isVisible()).toBe(true);
+      expect(await panelFrame.locator(".ag-inspector").isVisible()).toBe(true);
+
+      const panelMetrics = await panelFrame.locator("html").evaluate((el) => {
+        const summary = document.querySelector(".ag-details-summary");
+        const rootFontPx = parseFloat(getComputedStyle(el).fontSize) || 14;
+        return {
+          scrollWidth: el.scrollWidth,
+          innerWidth: window.innerWidth,
+          coarsePointer: window.matchMedia("(pointer: coarse)").matches,
+          summaryHeight: summary ? summary.getBoundingClientRect().height : 0,
+          expectedMinPx: 2.25 * rootFontPx - 0.5,
+        };
+      });
+      expect(panelMetrics.coarsePointer).toBe(true);
+      expect(panelMetrics.scrollWidth).toBeLessThanOrEqual(panelMetrics.innerWidth);
+      expect(panelMetrics.summaryHeight).toBeGreaterThanOrEqual(panelMetrics.expectedMinPx);
+
+      // 2. Work Status controls at 360x780 coarse pointer
+      await page.goto(`http://127.0.0.1:${harnessPort}/`, { waitUntil: "networkidle" });
+      const statusFrame = page.frameLocator("#status-frame");
+      await statusFrame.locator(".ag-row").first().waitFor({ state: "visible", timeout: 5_000 });
+      expect(await statusFrame.locator('[data-control="auto-mode"]').isVisible()).toBe(true);
+      expect(await statusFrame.locator('[data-control="fallback"]').isVisible()).toBe(true);
+      expect(await statusFrame.locator('[data-control="cleanup"]').isVisible()).toBe(true);
+      expect(await statusFrame.locator('[data-control="system1"]').isVisible()).toBe(true);
+
+      const statusMetrics = await statusFrame.locator("html").evaluate((el) => {
+        const pill = document.querySelector("button.ag-pill");
+        const rootFontPx = parseFloat(getComputedStyle(el).fontSize) || 14;
+        return {
+          scrollWidth: el.scrollWidth,
+          innerWidth: window.innerWidth,
+          coarsePointer: window.matchMedia("(pointer: coarse)").matches,
+          pillHeight: pill ? pill.getBoundingClientRect().height : 0,
+          expectedMinPx: 2.25 * rootFontPx - 0.5,
+        };
+      });
+      expect(statusMetrics.coarsePointer).toBe(true);
+      expect(statusMetrics.scrollWidth).toBeLessThanOrEqual(statusMetrics.innerWidth);
+      expect(statusMetrics.pillHeight).toBeGreaterThanOrEqual(statusMetrics.expectedMinPx);
+
+      await context.close();
       expect(errors).toEqual([]);
     } finally {
       await browser.close();

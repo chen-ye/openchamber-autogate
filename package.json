@@ -30,7 +30,10 @@
       "service": {
         "entry": "service/main.js",
         "runtime": "host",
-        "keepRunning": true
+        "keepRunning": true,
+        "provides": [
+          "opencode"
+        ]
       },
       "statusSection": {
         "entry": "status/index.html",
