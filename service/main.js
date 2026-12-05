@@ -1316,6 +1316,34 @@ var escapeSqlLikePattern = (term) => {
   const escaped = term.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
   return `%${escaped}%`;
 };
+var openReadonlyDbHandle = (dbPath) => {
+  let probeDb = null;
+  try {
+    probeDb = new DatabaseSync(dbPath, {
+      readOnly: true,
+      timeout: EVAL_STORE_BUSY_TIMEOUT_MS
+    });
+    probeDb.exec(`PRAGMA busy_timeout = ${EVAL_STORE_BUSY_TIMEOUT_MS};`);
+    probeDb.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get();
+    return probeDb;
+  } catch (err) {
+    if (probeDb && probeDb.isOpen) {
+      try {
+        probeDb.close();
+      } catch {}
+    }
+    const code = err?.errcode;
+    const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+    if (code !== 14 && !msg.includes("unable to open database file")) {
+      throw err;
+    }
+    const db = new DatabaseSync(dbPath, {
+      timeout: EVAL_STORE_BUSY_TIMEOUT_MS
+    });
+    db.exec(`PRAGMA busy_timeout = ${EVAL_STORE_BUSY_TIMEOUT_MS}; PRAGMA query_only = ON;`);
+    return db;
+  }
+};
 var withReadonlyDb = (dbPath, fallback, fn) => {
   const trimmed = dbPath.trim();
   if (!trimmed || trimmed === ":memory:")
@@ -1331,11 +1359,7 @@ var withReadonlyDb = (dbPath, fallback, fn) => {
   }
   let db = null;
   try {
-    db = new DatabaseSync(trimmed, {
-      readOnly: true,
-      timeout: EVAL_STORE_BUSY_TIMEOUT_MS
-    });
-    db.exec(`PRAGMA busy_timeout = ${EVAL_STORE_BUSY_TIMEOUT_MS};`);
+    db = openReadonlyDbHandle(trimmed);
     return fn(db);
   } catch {
     return fallback;
