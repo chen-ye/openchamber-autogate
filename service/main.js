@@ -844,7 +844,7 @@ var startOpenCodeEventWatcher = (options) => {
 
 // service/autogate-store.ts
 var DEFAULT_SYSTEM_ONE_ENDPOINT = "http://127.0.0.1:4006/v1/systemone";
-var DEFAULT_SYSTEM_ONE_MODEL = "gemini-decision-1";
+var DEFAULT_SYSTEM_ONE_MODEL = "gemini-decision-2";
 var DEFAULT_SYSTEM_ONE_TIMEOUT_MS = 4000;
 var DEFAULT_CLASSIFIER_MODEL = "google/gemini-3.5-flash-lite";
 var DEFAULT_CLASSIFIER_TIMEOUT_MS = 45000;

@@ -44,7 +44,7 @@ import {
 } from "./opencode-tracker.ts";
 
 export const DEFAULT_SYSTEM_ONE_ENDPOINT = "http://127.0.0.1:4006/v1/systemone";
-export const DEFAULT_SYSTEM_ONE_MODEL = "gemini-decision-1";
+export const DEFAULT_SYSTEM_ONE_MODEL = "gemini-decision-2";
 export const DEFAULT_SYSTEM_ONE_TIMEOUT_MS = 4000;
 export const DEFAULT_CLASSIFIER_MODEL = "google/gemini-3.5-flash-lite";
 export const DEFAULT_CLASSIFIER_TIMEOUT_MS = 45000;

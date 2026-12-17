@@ -40,7 +40,7 @@ AutoGate resolves its config directory from `$AUTOGATE_CONFIG` (using its parent
 | `AUTOGATE_SYSTEM_ONE_ENABLED` | `systemOne.enabled` | `false` |
 | `AUTOGATE_SYSTEM_ONE_MODE` | `systemOne.executionMode` | `"race"` (`"race"` or `"cascade"`) |
 | `AUTOGATE_SYSTEM_ONE_ENDPOINT` | `systemOne.endpoint` | `"http://127.0.0.1:4006/v1/systemone"` |
-| `AUTOGATE_SYSTEM_ONE_MODEL` | `systemOne.model` | `"gemini-decision-1"` |
+| `AUTOGATE_SYSTEM_ONE_MODEL` | `systemOne.model` | `"gemini-decision-2"` |
 | `AUTOGATE_SYSTEM_ONE_TIMEOUT_MS` | `systemOne.timeoutMs` | `4000` (ms) |
 | `AUTOGATE_SYSTEM_ONE_API_KEY` | `systemOne.apiKey` | — |
 
